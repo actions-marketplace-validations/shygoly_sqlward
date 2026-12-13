@@ -85,13 +85,13 @@ function review(facts, reference, metric, index) {
 
   if (!metric) add("METRIC_REQUIRED", "metric", "Select an approved metric and confirm its counting unit.");
   if (reference && !facts.sameDefinition) {
-    if (JSON.stringify(facts.projections) !== JSON.stringify(reference.projections)) {
+    if (JSON.stringify(facts.normProjections ?? facts.projections) !== JSON.stringify(reference.normProjections ?? reference.projections)) {
       add("PROJECTION_DIFFERS", "SELECT", "Compare aggregation, counting key and formula with the approved projection.");
     }
-    if (facts.predicate !== reference.predicate) {
+    if ((facts.normPredicate ?? facts.predicate) !== (reference.normPredicate ?? reference.predicate)) {
       add("PREDICATE_DIFFERS", "WHERE", "Check date field, exclusions and thresholds against the approved predicate.");
     }
-    if (JSON.stringify(facts.groupBy) !== JSON.stringify(reference.groupBy)) {
+    if (JSON.stringify(facts.normGroupBy ?? facts.groupBy) !== JSON.stringify(reference.normGroupBy ?? reference.groupBy)) {
       add("GROUPING_DIFFERS", "GROUP BY", "Restore the approved output grain or confirm the requested breakdown.");
     }
     add("METRIC_DEFINITION_DIFFERS", "statement", "Review the structural difference or retry with the approved SQL.");

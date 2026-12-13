@@ -1,0 +1,5 @@
+- [x] 1. Reproduce the alias false positive
+- [x] 2. Normalize table aliases and column qualifiers in `query_facts`
+- [x] 3. Compare normalized forms in `review()`
+- [x] 4. Regression tests: alias, table-qualified, `AS` alias, real differences still reviewed, self-join stays conservative
+- [ ] 5. Optional opt-in MIMIC-IV Demo execution benchmark (hash-pinned downloads, equivalent-SQL control)

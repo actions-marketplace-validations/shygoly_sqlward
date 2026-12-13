@@ -1,6 +1,6 @@
 # `sqlward`
 
-Offline, zero-Python WebAssembly runtime for **SqlWard** (`v0.6.0`).
+Offline, zero-Python WebAssembly runtime for **SqlWard** (`v0.6.1`).
 
 This package is the unscoped convenience entry point that re-exports [`@szdatatalk/sqlward`](https://www.npmjs.com/package/@szdatatalk/sqlward).
 

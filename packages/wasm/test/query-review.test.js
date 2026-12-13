@@ -72,3 +72,31 @@ test("context paths, missing metadata, cross joins, partitions, binding, histori
   assert.equal(candidate.revision,"fixture-1");
   assert.throws(() => review(m.id, "SELECT 1; SELECT 2"));
 });
+
+test("alias and qualifier-only differences do not trigger review (sqlward#7)", () => {
+  const cat = { version: "t", relations: { admissions: { columns: ["subject_id", "hadm_id", "flag"] } },
+    metrics: [{ id: "patients", baseTable: "admissions", grain: "patients", dialect: "postgres",
+      sql: "SELECT COUNT(DISTINCT subject_id) FROM admissions WHERE flag = 1" }] };
+  const run = sql => wasm.reviewQuery({ catalog: cat, metricId: "patients", dialect: "postgres", sql });
+  for (const sql of [
+    "SELECT COUNT(DISTINCT subject_id) FROM admissions WHERE flag = 1",
+    "SELECT COUNT(DISTINCT a.subject_id) FROM admissions a WHERE a.flag = 1",
+    "SELECT COUNT(DISTINCT admissions.subject_id) FROM admissions WHERE admissions.flag = 1",
+    "SELECT COUNT(DISTINCT x.subject_id) FROM admissions AS x WHERE x.flag = 1",
+  ]) {
+    const r = run(sql);
+    assert.equal(r.status, "MATCH", `${sql} -> ${JSON.stringify(r.diagnostics)}`);
+  }
+  // real differences must still be reported
+  assert.ok(codes(run("SELECT COUNT(DISTINCT a.hadm_id) FROM admissions a WHERE a.flag = 1")).includes("PROJECTION_DIFFERS"));
+  assert.ok(codes(run("SELECT COUNT(DISTINCT a.subject_id) FROM admissions a WHERE a.flag = 2")).includes("PREDICATE_DIFFERS"));
+  assert.ok(codes(run("SELECT COUNT(a.subject_id) FROM admissions a WHERE a.flag = 1")).includes("PROJECTION_DIFFERS"));
+});
+
+test("alias normalization stays conservative for self-joins", () => {
+  const cat = { version: "t", relations: { t: { columns: ["id", "parent"] } },
+    metrics: [{ id: "m", baseTable: "t", grain: "rows", dialect: "postgres", sql: "SELECT COUNT(*) FROM t" }] };
+  const r = wasm.reviewQuery({ catalog: cat, metricId: "m", dialect: "postgres",
+    sql: "SELECT COUNT(*) FROM t a JOIN t b ON a.id = b.parent" });
+  assert.equal(r.status, "REVIEW");
+});

@@ -1,7 +1,7 @@
 //! Bounded, offline AST facts for the question-answering review contract.
 use crate::{fold_ident, parse_expressions_bounded};
 use polyglot_sql::expressions::{Column, Identifier, Join, JoinKind};
-use polyglot_sql::traversal::ExpressionWalk;
+use polyglot_sql::traversal::{transform_all, ExpressionWalk};
 use polyglot_sql::Expression;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -89,6 +89,53 @@ fn render(expr: &Expression) -> Result<String, String> {
     }
 }
 
+/// Rewrites table aliases and column qualifiers to a canonical, alias-free form so that
+/// `a.x FROM t a`, `t.x FROM t` and `x FROM t` compare equal. Only applied to a single flat
+/// SELECT whose tables are all distinct; anything else is returned unchanged (conservative).
+fn normalize(ast: &Expression, dialect: &str) -> Result<Expression, String> {
+    let mut selects = 0;
+    let mut tables: Vec<(String, Identifier)> = Vec::new();
+    for expr in ast.dfs() {
+        match expr {
+            Expression::Select(s) => {
+                selects += 1;
+                if s.with.is_some() {
+                    selects += 1;
+                }
+            }
+            Expression::Table(t) => tables.push((
+                identifier(t.alias.as_ref().unwrap_or(&t.name), dialect),
+                t.name.clone(),
+            )),
+            _ => {}
+        }
+    }
+    let mut names: Vec<String> = tables.iter().map(|(_, n)| identifier(n, dialect)).collect();
+    names.sort();
+    let distinct = names.windows(2).all(|w| w[0] != w[1]);
+    if selects != 1 || tables.is_empty() || !distinct {
+        return Ok(ast.clone());
+    }
+    let single = tables.len() == 1;
+    transform_all(ast.clone(), &|expr| match expr {
+        Expression::Column(mut c) => {
+            if let Some(q) = c.table.as_ref().map(|t| identifier(t, dialect)) {
+                if let Some((_, name)) = tables.iter().find(|(qualifier, _)| *qualifier == q) {
+                    c.table = if single { None } else { Some(name.clone()) };
+                }
+            }
+            Ok(Expression::Column(c))
+        }
+        Expression::Table(mut t) => {
+            t.alias = None;
+            t.alias_explicit_as = false;
+            Ok(Expression::Table(t))
+        }
+        other => Ok(other),
+    })
+    .map_err(|e| e.to_string())
+}
+
 pub fn query_facts(req: &QueryRequest) -> Result<Value, String> {
     let dialect = &req.dialect;
 
@@ -105,8 +152,11 @@ pub fn query_facts(req: &QueryRequest) -> Result<Value, String> {
         .as_ref()
         .map(|reference| {
             parse_expressions_bounded(reference, dialect, 65536, 4096, 64)
-                .map(|parsed| parsed == statements)
                 .map_err(|e| e.to_string())
+                .and_then(|parsed| match (parsed.as_slice(), statements.as_slice()) {
+                    ([a], [b]) => Ok(normalize(a, dialect)? == normalize(b, dialect)?),
+                    _ => Ok(parsed == statements),
+                })
         })
         .transpose()?;
     let mut tables = Vec::new();
@@ -171,12 +221,38 @@ pub fn query_facts(req: &QueryRequest) -> Result<Value, String> {
         })
         .transpose()?
         .unwrap_or_default();
+    let norm = normalize(ast, dialect)?;
+    let Expression::Select(nsel) = &norm else {
+        return Err("Expected one SELECT statement".into());
+    };
+    let norm_projections = nsel
+        .expressions
+        .iter()
+        .map(render)
+        .collect::<Result<Vec<_>, _>>()?;
+    let norm_predicate = nsel
+        .where_clause
+        .as_ref()
+        .map(|w| render(&w.this))
+        .transpose()?;
+    let norm_groups = nsel
+        .group_by
+        .as_ref()
+        .map(|g| {
+            g.expressions
+                .iter()
+                .map(render)
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
     Ok(
         json!({"sameDefinition":same_definition,"sourceSql":req.sql, "tables":tables,"columns":columns,"joins":joins,
         "multipleFrom":select.from.as_ref().is_some_and(|f|f.expressions.len()>1),
         "nested":selects>1 || select.with.is_some(),"aggregates":aggregates,"groupBy":groups,
         "projections":select.expressions.iter().map(render).collect::<Result<Vec<_>,_>>()?,
         "predicate":select.where_clause.as_ref().map(|w|render(&w.this)).transpose()?,
-        "filterKeys":filter_keys}),
+        "filterKeys":filter_keys,
+        "normProjections":norm_projections,"normPredicate":norm_predicate,"normGroupBy":norm_groups}),
     )
 }
