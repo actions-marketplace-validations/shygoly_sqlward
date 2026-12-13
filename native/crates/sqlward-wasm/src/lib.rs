@@ -60,7 +60,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::slice;
 use wasm_bindgen::prelude::*;
 
-pub const WASM_VERSION: &str = "0.6.0";
+pub const WASM_VERSION: &str = "0.6.1";
 pub const MAX_WASM_INPUT_BYTES: usize = 1_048_576; // 1 MiB ceiling for single-SQL WASM payloads
 pub const MAX_WASM_DBT_INPUT_BYTES: usize = 8 * 1_048_576; // 8 MiB ceiling for slimmed/batched dbt payloads
 

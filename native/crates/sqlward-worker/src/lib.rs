@@ -38,7 +38,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use thiserror::Error;
 
-pub const WORKER_VERSION: &str = "0.6.0";
+pub const WORKER_VERSION: &str = "0.6.1";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

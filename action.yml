@@ -78,7 +78,7 @@ inputs:
   sqlward-version:
     description: "Version of @szdatatalk/sqlward to install from npm (or 'local' when running inside shygoly/sqlward)."
     required: false
-    default: "0.6.0"
+    default: "0.6.1"
   report-path:
     description: "Output path for the structured JSON gate report."
     required: false

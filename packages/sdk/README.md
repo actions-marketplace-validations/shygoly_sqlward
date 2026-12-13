@@ -1,6 +1,6 @@
 # `@szdatatalk/sqlward-sdk`
 
-Dependency-free, typed TypeScript HTTP client for the **SqlWard** column-level SQL lineage API (`v0.6.0`).
+Dependency-free, typed TypeScript HTTP client for the **SqlWard** column-level SQL lineage API (`v0.6.1`).
 
 - Strict contract validation on all HTTP responses (`200`, `413`, `422`, `429`, `500`) with fail-closed error sanitization.
 - Canonical graph normalization via `normalizeParseResponse`.

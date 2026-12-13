@@ -235,7 +235,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sqlward-adapter-polyglot"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "polyglot-sql",
  "serde",
@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "sqlward-adapters"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "sqlward-binding"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "sqlward-cli"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "sqlward-ir"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "sqlward-lineage"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "sqlward-policy"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "sqlward-semantic"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "polyglot-sql",
  "serde",
@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "sqlward-semantic-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -346,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "sqlward-wasm"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "sqlward-worker"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "libc",
  "serde",

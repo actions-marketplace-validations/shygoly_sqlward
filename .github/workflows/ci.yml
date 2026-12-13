@@ -121,14 +121,14 @@ jobs:
         run: |
           SQLWARD_WASM_PATH="$PWD/native/target/wasm32-unknown-unknown/release/sqlward_wasm.wasm" \
             node --test scripts/github-action/test/action.test.mjs
-      - name: "Dogfood official GitHub Action against live npm @szdatatalk/sqlward@0.5.0"
+      - name: "Dogfood official GitHub Action against live npm @szdatatalk/sqlward@0.6.0"
         id: dogfood
         uses: ./
         with:
           manifest: packages/glue/test/fixtures/dbt/golden/manifest.json
           catalog: packages/glue/test/fixtures/dbt/golden/catalog.json
           comment-pr: "false"
-          sqlward-version: "0.5.0"
+          sqlward-version: "0.6.0"
       - name: Verify Dogfood Action outputs
         shell: bash
         env:

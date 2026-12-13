@@ -5,7 +5,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-green.svg)](LICENSE)
 
 Offline, deterministic, evidence-aware column-level SQL lineage and security
-guardrail engine — **100% Pure Rust + WebAssembly (`v0.6.0`, zero Python
+guardrail engine — **100% Pure Rust + WebAssembly (`v0.6.1`, zero Python
 runtime)**.
 
 > **Apache-2.0 Open Source · Zero SQL Execution · Zero Python Dependency**
