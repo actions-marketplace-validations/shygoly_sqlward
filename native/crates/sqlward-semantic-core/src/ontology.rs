@@ -49,6 +49,8 @@ pub struct OntologyAttribute {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_sensitivity: Option<String>,
@@ -85,6 +87,10 @@ pub struct OntologyDefinition {
     pub schema_version: String,
     pub ontology_id: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_catalog: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_schema: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entities: Vec<OntologyEntity>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -628,6 +634,7 @@ pub fn from_legacy_v1_snapshot(
             owner_id: None,
             object_type: obj.object_type,
             semantic_type: None,
+            value_type: obj.value_type.clone(),
             unit: None,
             max_sensitivity: obj.max_sensitivity.clone(),
             analytics_spec: Some(obj.spec.clone()),
@@ -638,6 +645,8 @@ pub fn from_legacy_v1_snapshot(
         schema_version: DECOUPLED_SCHEMA_VERSION.to_string(),
         ontology_id: snapshot.snapshot_id.clone(),
         version: snapshot.schema_version.clone(),
+        default_catalog: snapshot.default_catalog.clone(),
+        default_schema: snapshot.default_schema.clone(),
         entities: Vec::new(),
         events: Vec::new(),
         attributes,
@@ -772,6 +781,7 @@ pub fn to_legacy_v1_snapshot(
             table_role: tb.table_role,
             physical_relation: tb.physical_relation.clone(),
             custom_view_sql: tb.custom_view_sql.clone(),
+            logical_size: None,
         })
         .collect();
 
@@ -782,6 +792,7 @@ pub fn to_legacy_v1_snapshot(
             object_code: a.attribute_id.clone(),
             object_type: a.object_type,
             max_sensitivity: a.max_sensitivity.clone(),
+            value_type: a.value_type.clone(),
             spec: a.analytics_spec.clone().unwrap_or_default(),
         })
         .collect();
@@ -809,6 +820,8 @@ pub fn to_legacy_v1_snapshot(
             link_type: l.link_type.clone(),
             cardinality: l.cardinality,
             join_specs: l.join_specs.clone(),
+            allocation_weight_column: None,
+            join_cost: None,
         })
         .collect();
 
@@ -820,6 +833,8 @@ pub fn to_legacy_v1_snapshot(
         schema_version: ONTOLOGY_SCHEMA_VERSION.to_string(),
         snapshot_id: ontology.ontology_id.clone(),
         dialect: catalog.dialect.clone(),
+        default_catalog: ontology.default_catalog.clone(),
+        default_schema: ontology.default_schema.clone(),
         logical_tables,
         objects,
         mappings,

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import {
   analyzeDbtBatched,
@@ -7,12 +8,14 @@ import {
   defaultWasmPath,
   instantiateWasm,
   runWasmWorker,
+  sha256Hex,
   slimDbtManifest,
   PROMOTED,
   CONTRACT_VERSION,
   MAX_WASM_INPUT_BYTES,
   MAX_WASM_DBT_INPUT_BYTES,
 } from "../index.js";
+import * as browserEntry from "../browser.js";
 
 const packageVersion = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url))).version;
 
@@ -686,4 +689,321 @@ test("Stage 7 prepared catalog cache parity, tenant isolation, staleness, and ev
       }),
     /POLICY_SESSION_NOT_FOUND/,
   );
+});
+
+test("Zero-Node browser entry: static scan proves zero node:*, Buffer, or process references and valid package exports", () => {
+  const browserFiles = [
+    new URL("../core.js", import.meta.url),
+    new URL("../browser.js", import.meta.url),
+    new URL("../query-review.js", import.meta.url),
+  ];
+  const wrapperBrowserUrl = new URL("../../sqlward/browser.js", import.meta.url);
+  if (fs.existsSync(wrapperBrowserUrl)) {
+    browserFiles.push(wrapperBrowserUrl);
+  }
+
+  const forbiddenPatterns = [
+    { name: "node: specifier", re: /["'`]node:[a-z0-9_/-]+["'`]/i },
+    { name: "raw node: reference", re: /\bnode:[a-z0-9_/-]+/i },
+    { name: "Buffer global", re: /\bBuffer\b/ },
+    { name: "process global", re: /\bprocess\b/ },
+    { name: "worker_threads", re: /\bworker_threads\b/ },
+  ];
+
+  for (const fileUrl of browserFiles) {
+    const src = fs.readFileSync(fileUrl, "utf8");
+    for (const { name, re } of forbiddenPatterns) {
+      assert.equal(
+        re.test(src),
+        false,
+        `Forbidden ${name} found in zero-Node module ${fileUrl.pathname}`,
+      );
+    }
+  }
+
+  assert.equal("defaultWasmPath" in browserEntry, false);
+  assert.equal("runWasmWorker" in browserEntry, false);
+  assert.equal(typeof browserEntry.instantiateWasm, "function");
+  assert.equal(typeof browserEntry.analyzeDbtBatched, "function");
+  assert.equal(typeof browserEntry.sha256Hex, "function");
+  assert.equal(browserEntry.PROMOTED, PROMOTED);
+  assert.equal(browserEntry.CONTRACT_VERSION, CONTRACT_VERSION);
+  assert.equal(browserEntry.MAX_WASM_INPUT_BYTES, MAX_WASM_INPUT_BYTES);
+  assert.equal(browserEntry.MAX_WASM_DBT_INPUT_BYTES, MAX_WASM_DBT_INPUT_BYTES);
+
+  const nodePkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.deepEqual(nodePkg.exports["."].browser, {
+    types: "./browser.d.ts",
+    import: "./browser.js",
+  });
+  assert.deepEqual(nodePkg.exports["./browser"], {
+    types: "./browser.d.ts",
+    import: "./browser.js",
+  });
+  assert.equal(nodePkg.exports["./wasm/sqlward_wasm.wasm"], "./wasm/sqlward_wasm.wasm");
+  assert.ok(nodePkg.files.includes("core.js"));
+  assert.ok(nodePkg.files.includes("browser.js"));
+  assert.ok(nodePkg.files.includes("browser.d.ts"));
+
+  const wrapperPkgUrl = new URL("../../sqlward/package.json", import.meta.url);
+  if (fs.existsSync(wrapperPkgUrl)) {
+    const wrapperPkg = JSON.parse(fs.readFileSync(wrapperPkgUrl, "utf8"));
+    assert.deepEqual(wrapperPkg.exports["."].browser, {
+      types: "./browser.d.ts",
+      import: "./browser.js",
+    });
+    assert.deepEqual(wrapperPkg.exports["./browser"], {
+      types: "./browser.d.ts",
+      import: "./browser.js",
+    });
+    assert.ok(wrapperPkg.files.includes("browser.js"));
+    assert.ok(wrapperPkg.files.includes("browser.d.ts"));
+  }
+});
+
+test("Zero-Node browser entry: pure-JS sha256Hex matches node:crypto bit-for-bit across boundary lengths and UTF-8", () => {
+  const stringVectors = [
+    "",
+    "a",
+    "abc",
+    "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+    "中文指标口径🧪🚀SqlWard",
+    "x".repeat(55),
+    "x".repeat(56),
+    "x".repeat(63),
+    "x".repeat(64),
+    "x".repeat(65),
+    "y".repeat(127),
+    "y".repeat(128),
+    "y".repeat(129),
+    "z".repeat(1024),
+  ];
+
+  for (const input of stringVectors) {
+    const expected = crypto.createHash("sha256").update(input, "utf8").digest("hex");
+    assert.equal(browserEntry.sha256Hex(input), expected, `sha256Hex mismatch for len=${input.length}`);
+    assert.equal(sha256Hex(input), expected);
+  }
+
+  const raw = new Uint8Array(256);
+  for (let i = 0; i < raw.length; i++) raw[i] = (i * 37 + 13) & 0xff;
+  assert.equal(browserEntry.sha256Hex(raw), crypto.createHash("sha256").update(raw).digest("hex"));
+  assert.equal(browserEntry.sha256Hex(raw.buffer), crypto.createHash("sha256").update(raw).digest("hex"));
+  const slice = raw.subarray(17, 150);
+  assert.equal(browserEntry.sha256Hex(slice), crypto.createHash("sha256").update(slice).digest("hex"));
+});
+
+test("Zero-Node browser entry: instantiateWasm supports all standard WebAssembly sources and fails closed", async (t) => {
+  const wasmPath = defaultWasmPath();
+  if (!fs.existsSync(wasmPath)) {
+    t.skip(`WASM binary not staged at ${wasmPath}`);
+    return;
+  }
+  const wasmBuf = fs.readFileSync(wasmPath);
+  const wasmU8 = new Uint8Array(wasmBuf.buffer.slice(wasmBuf.byteOffset, wasmBuf.byteOffset + wasmBuf.byteLength));
+  const wasmAb = wasmU8.buffer.slice(0);
+  const wasmMod = await WebAssembly.compile(wasmU8);
+
+  const probeReq = {
+    dialect: "postgres",
+    sql: "INSERT INTO dws.out (id) SELECT id FROM ods.orders",
+    catalogSchema: { "ods.orders": ["id"] },
+  };
+  const expectedDigest = (await instantiateWasm(wasmPath)).parseColumn(probeReq).graphDigest;
+
+  const fromU8 = await browserEntry.instantiateWasm(wasmU8);
+  assert.equal(fromU8.parseColumn(probeReq).graphDigest, expectedDigest);
+
+  const fromAb = await browserEntry.instantiateWasm(wasmAb);
+  assert.equal(fromAb.parseColumn(probeReq).graphDigest, expectedDigest);
+
+  const fromMod = await browserEntry.instantiateWasm(wasmMod);
+  assert.equal(fromMod.parseColumn(probeReq).graphDigest, expectedDigest);
+
+  const respWasm = new Response(wasmU8, { status: 200, headers: { "content-type": "application/wasm" } });
+  const fromRespWasm = await browserEntry.instantiateWasm(respWasm);
+  assert.equal(fromRespWasm.parseColumn(probeReq).graphDigest, expectedDigest);
+
+  const respFallback = new Response(wasmU8, { status: 200, headers: { "content-type": "application/octet-stream" } });
+  const fromRespFallback = await browserEntry.instantiateWasm(respFallback);
+  assert.equal(fromRespFallback.parseColumn(probeReq).graphDigest, expectedDigest);
+
+  const fromPromiseResp = await browserEntry.instantiateWasm(
+    Promise.resolve(new Response(wasmU8, { status: 200, headers: { "content-type": "application/wasm" } })),
+  );
+  assert.equal(fromPromiseResp.parseColumn(probeReq).graphDigest, expectedDigest);
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const urlStr = input instanceof URL ? input.href : String(input);
+    if (urlStr.endsWith("/missing.wasm")) {
+      return new Response("Not Found", { status: 404, statusText: "Not Found" });
+    }
+    return new Response(wasmU8, { status: 200, headers: { "content-type": "application/wasm" } });
+  };
+  try {
+    const fromUrlObj = await browserEntry.instantiateWasm(new URL("https://example.invalid/sqlward_wasm.wasm"));
+    assert.equal(fromUrlObj.parseColumn(probeReq).graphDigest, expectedDigest);
+
+    const fromUrlStr = await browserEntry.instantiateWasm("https://example.invalid/sqlward_wasm.wasm");
+    assert.equal(fromUrlStr.parseColumn(probeReq).graphDigest, expectedDigest);
+
+    await assert.rejects(
+      () => browserEntry.instantiateWasm("https://example.invalid/missing.wasm"),
+      /WASM_FETCH_FAILED.*404/,
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  await assert.rejects(() => browserEntry.instantiateWasm(), /WASM_SOURCE_REQUIRED/);
+  await assert.rejects(() => browserEntry.instantiateWasm(null), /WASM_SOURCE_REQUIRED/);
+  await assert.rejects(() => browserEntry.instantiateWasm(12345), /WASM_SOURCE_UNSUPPORTED/);
+  await assert.rejects(
+    () => browserEntry.instantiateWasm(new Response("boom", { status: 503, statusText: "Unavailable" })),
+    /WASM_FETCH_FAILED.*503/,
+  );
+});
+
+test("Zero-Node browser entry: bit-for-bit parity with Node index.js across lineage, dbt, semantic compiler, query review, and UTF-8 byte caps", async (t) => {
+  const wasmPath = defaultWasmPath();
+  if (!fs.existsSync(wasmPath)) {
+    t.skip(`WASM binary not staged at ${wasmPath}`);
+    return;
+  }
+  const wasmBytes = new Uint8Array(fs.readFileSync(wasmPath));
+  const nodeWasm = await instantiateWasm(wasmPath);
+  const browserWasm = await browserEntry.instantiateWasm(wasmBytes);
+
+  const lineageReq = {
+    dialect: "postgres",
+    sql: "INSERT INTO dws.order_summary (user_id, total_amt) SELECT o.user_id, SUM(o.amount) FROM ods.orders o WHERE o.status = 'PAID' GROUP BY o.user_id",
+    catalogSchema: { "ods.orders": ["user_id", "amount", "status"] },
+  };
+  assert.deepEqual(browserWasm.parseColumn(lineageReq), nodeWasm.parseColumn(lineageReq));
+
+  const dbtManifest = {
+    metadata: {
+      dbt_schema_version: "https://schemas.getdbt.com/dbt/manifest/v12.json",
+      dbt_version: "1.8.0",
+      adapter_type: "postgres",
+      project_id: "proj-browser-parity",
+      invocation_id: "inv-browser-1",
+    },
+    sources: {
+      "source.p.raw.orders": {
+        unique_id: "source.p.raw.orders",
+        resource_type: "source",
+        name: "orders",
+        database: "dw",
+        schema: "raw",
+      },
+    },
+    nodes: {
+      "model.p.stg_orders": {
+        unique_id: "model.p.stg_orders",
+        resource_type: "model",
+        name: "stg_orders",
+        database: "dw",
+        schema: "stg",
+        config: { materialized: "view" },
+        depends_on: { nodes: ["source.p.raw.orders"] },
+        compiled_code: "SELECT id, amount FROM raw.orders",
+      },
+      "model.p.fct_orders": {
+        unique_id: "model.p.fct_orders",
+        resource_type: "model",
+        name: "fct_orders",
+        database: "dw",
+        schema: "dws",
+        config: { materialized: "table" },
+        depends_on: { nodes: ["model.p.stg_orders"] },
+        compiled_code: "SELECT id, SUM(amount) AS total_amount FROM stg.stg_orders GROUP BY id",
+      },
+    },
+  };
+  const nodeDbt = nodeWasm.analyzeDbt({ manifest: dbtManifest, analyzeSql: true });
+  const browserDbt = browserWasm.analyzeDbt({ manifest: dbtManifest, analyzeSql: true });
+  assert.deepEqual(browserDbt, nodeDbt);
+
+  const browserBatched = await browserEntry.analyzeDbtBatched(
+    { manifest: dbtManifest, analyzeSql: true },
+    { wasm: browserWasm, batchSize: 1 },
+  );
+  assert.equal(browserBatched.snapshot_id, nodeDbt.snapshot_id);
+  assert.equal(browserBatched.evidence_id, nodeDbt.evidence_id);
+  assert.deepEqual(browserBatched.edges, nodeDbt.edges);
+
+  const ontologySnapshot = {
+    schemaVersion: "1.0.0",
+    snapshotId: "browser-sem-parity-v1",
+    dialect: "postgres",
+    logicalTables: [{ logicalTableId: "lt_orders", tableRole: "FACT", physicalRelation: "ods.orders" }],
+    objects: [
+      { objectCode: "gmv", objectType: "METRIC", spec: { metricKind: "BASE", aggregation: "SUM" } },
+      { objectCode: "region", objectType: "DIMENSION" },
+    ],
+    mappings: [
+      { objectCode: "gmv", mappingRole: "MEASURE", logicalTableId: "lt_orders", physicalColumn: "amount" },
+      { objectCode: "region", mappingRole: "KEY", logicalTableId: "lt_orders", physicalColumn: "region" },
+    ],
+    links: [],
+  };
+  const physicalSchema = { "ods.orders": ["amount", "region"] };
+  const nodePrep = nodeWasm.prepareSemanticSnapshot(ontologySnapshot, physicalSchema);
+  const browserPrep = browserWasm.prepareSemanticSnapshot(ontologySnapshot, physicalSchema);
+  assert.equal(browserPrep.status, "OK");
+  assert.equal(browserPrep.snapshotDigest, nodePrep.snapshotDigest);
+
+  const semQuery = { metrics: ["gmv"], dimensions: [{ objectCode: "region" }], parameterMode: "POSITIONAL" };
+  assert.deepEqual(
+    browserWasm.compileSemanticQuery(browserPrep.handle, semQuery),
+    nodeWasm.compileSemanticQuery(nodePrep.handle, semQuery),
+  );
+  assert.deepEqual(
+    browserWasm.retrieveSemanticContext(browserPrep.handle, { maxBytes: 4096 }),
+    nodeWasm.retrieveSemanticContext(nodePrep.handle, { maxBytes: 4096 }),
+  );
+  assert.equal(browserWasm.evictSemanticSnapshot(browserPrep.handle).evicted, true);
+  assert.equal(nodeWasm.evictSemanticSnapshot(nodePrep.handle).evicted, true);
+
+  const reviewReq = {
+    catalog: {
+      version: "1.0.0",
+      relations: {
+        orders: { columns: ["order_id", "amount"], primaryKey: ["order_id"] },
+        items: { columns: ["item_id", "order_id", "qty"], primaryKey: ["item_id"] },
+      },
+      relationships: [
+        { left: { table: "orders", column: "order_id" }, right: { table: "items", column: "order_id" }, cardinality: "one-to-many" },
+      ],
+      metrics: [
+        { id: "order_total", baseTable: "orders", grain: "order", dialect: "postgres", sql: "SELECT SUM(o.amount) FROM orders o" },
+      ],
+    },
+    metricId: "order_total",
+    dialect: "postgres",
+    sql: "SELECT SUM(o.amount) FROM orders o JOIN items i ON o.order_id = i.order_id",
+  };
+  const nodeRev = nodeWasm.reviewQuery(reviewReq);
+  const browserRev = browserWasm.reviewQuery(reviewReq);
+  assert.equal(browserRev.status, "REVIEW");
+  assert.ok(browserRev.diagnostics.some((d) => d.code === "FANOUT_RISK"));
+  assert.deepEqual(browserRev, nodeRev);
+
+  const candReq = {
+    sql: "SELECT o.order_id, SUM(o.amount) FROM orders o GROUP BY o.order_id",
+    dialect: "postgres",
+    sourceId: "bi-1",
+    revision: "r1",
+  };
+  assert.deepEqual(
+    browserWasm.extractQueryCandidate(candReq),
+    nodeWasm.extractQueryCandidate(candReq),
+  );
+
+  const multibyteOverLimit = "中".repeat(400_000);
+  assert.ok(multibyteOverLimit.length < MAX_WASM_INPUT_BYTES);
+  assert.throws(() => browserWasm.graphDigestFromEdges(multibyteOverLimit), /WASM_INPUT_TOO_LARGE/);
+  assert.throws(() => nodeWasm.graphDigestFromEdges(multibyteOverLimit), /WASM_INPUT_TOO_LARGE/);
 });

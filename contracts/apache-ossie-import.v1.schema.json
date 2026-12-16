@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sqlward:contracts:apache-ossie-import:v1",
+  "title": "ApacheOssieImportV1",
+  "description": "Version-isolated offline Apache Ossie (0.2.x profile) import contract and deterministic SqlWard lowering output.",
+  "type": "object",
+  "required": ["status", "diagnostics"],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["OK", "ERROR"]
+    },
+    "profileVersion": {
+      "type": "string",
+      "const": "0.2.x"
+    },
+    "ontologyDefinition": {
+      "anyOf": [
+        { "type": "object" },
+        { "type": "null" }
+      ]
+    },
+    "mappingSet": {
+      "anyOf": [
+        { "type": "object" },
+        { "type": "null" }
+      ]
+    },
+    "ontologySnapshot": {
+      "anyOf": [
+        { "type": "object" },
+        { "type": "null" }
+      ]
+    },
+    "physicalSchema": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": { "type": "string" }
+      }
+    },
+    "snapshotDigest": {
+      "anyOf": [
+        { "type": "string", "minLength": 64, "maxLength": 71 },
+        { "type": "null" }
+      ]
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["code", "severity", "message"],
+        "properties": {
+          "code": { "type": "string" },
+          "severity": { "type": "string", "enum": ["ERROR", "WARNING", "INFO"] },
+          "message": { "type": "string" },
+          "objectCode": { "type": ["string", "null"] },
+          "details": { "type": ["object", "null"] }
+        }
+      }
+    }
+  }
+}

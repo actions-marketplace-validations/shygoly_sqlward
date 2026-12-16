@@ -1,6 +1,6 @@
 # `@szdatatalk/sqlward`
 
-Zero-Python, offline WebAssembly runtime for **SqlWard** (`v0.6.1`).
+Zero-Python, offline WebAssembly runtime for **SqlWard** (`v0.7.0`).
 
 Deterministic static SQL analysis with zero runtime dependencies and zero SQL execution:
 
@@ -9,6 +9,8 @@ Deterministic static SQL analysis with zero runtime dependencies and zero SQL ex
 - **Security policy & replayable evidence**: `preparePolicySnapshot`, `evaluatePolicyPrepared`, `evaluatePolicy`, `verifyReceipt`, `verifyWorkflowEvidence`.
 - **Pure-Rust domain adapters**: `bind`, `analyzeDbt`, `analyzeDbtBatched`, `diffDbt`, `impactDbt`, `profileOmop`, `analyzeMappingImpact`, `queryRobotImpact`, `verifyInterop`.
 - **Bounded worker execution**: `runWasmWorker` runs analysis in a terminable `node:worker_threads` worker with `AbortSignal`, timeout, and a 1 MiB payload cap.
+- **Zero-Node Browser / Edge entry (`@szdatatalk/sqlward/browser`)**: zero `node:*`, `Buffer`, or `process` imports; instantiates directly from `Uint8Array`, `ArrayBuffer`, `WebAssembly.Module`, `Response`, `Promise<Response>`, or `URL` (and auto-resolves via conditional `"browser"` export).
+- **Semantic ontology compiler & interop**: `prepareSemanticSnapshot`, `compileSemanticQuery` (with entity weighting, formulas, `POSITIONAL` params, and `BRIDGE` allocation), `importApacheOssieModel`, and byte-budgeted `retrieveSemanticContext`.
 
 ## Install
 

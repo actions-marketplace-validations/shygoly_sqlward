@@ -47,8 +47,10 @@ use sqlward_policy::{
     WorkflowEvidenceBundleV1,
 };
 use sqlward_semantic::{
-    compile_semantic_query_with_options, prepare_semantic_snapshot, CompileMode, CompileOptions,
-    OntologySnapshot, PhysicalSchema, PreparedSemanticSnapshot, SemanticQuery,
+    compile_semantic_query_with_options, import_apache_ossie, prepare_semantic_snapshot,
+    retrieve_semantic_context as retrieve_ontology_context, CompileMode, CompileOptions,
+    OntologySnapshot, PhysicalSchema, PreparedSemanticSnapshot,
+    SemanticContextRequest as OntologyContextRequest, SemanticQuery,
 };
 use sqlward_semantic_core::{
     check_target_assignment, from_legacy_v1_snapshot, lower_relational_plan, to_legacy_v1_snapshot,
@@ -60,7 +62,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::slice;
 use wasm_bindgen::prelude::*;
 
-pub const WASM_VERSION: &str = "0.6.1";
+pub const WASM_VERSION: &str = "0.7.0";
 pub const MAX_WASM_INPUT_BYTES: usize = 1_048_576; // 1 MiB ceiling for single-SQL WASM payloads
 pub const MAX_WASM_DBT_INPUT_BYTES: usize = 8 * 1_048_576; // 8 MiB ceiling for slimmed/batched dbt payloads
 
@@ -833,6 +835,78 @@ pub fn lower_relational_plan_bounded(req_json: &str) -> Result<String, String> {
     serde_json::to_string(&result).map_err(|e| e.to_string())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportOssieWasmReq {
+    model: Value,
+    #[serde(default = "default_ossie_dialect")]
+    dialect: String,
+}
+
+fn default_ossie_dialect() -> String {
+    "postgres".to_string()
+}
+
+pub fn import_apache_ossie_bounded(req_json: &str) -> Result<String, String> {
+    if req_json.len() > MAX_WASM_INPUT_BYTES {
+        return Err("WASM_INPUT_TOO_LARGE: request exceeds 1 MiB limit".into());
+    }
+    let req: ImportOssieWasmReq =
+        serde_json::from_str(req_json).map_err(|e| format!("import apache ossie json: {e}"))?;
+    let result = import_apache_ossie(&req.model, &req.dialect);
+    serde_json::to_string(&result).map_err(|e| e.to_string())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RetrieveSemanticContextWasmReq {
+    #[serde(default)]
+    handle: Option<String>,
+    #[serde(default)]
+    ontology_snapshot: Option<OntologySnapshot>,
+    #[serde(default)]
+    physical_schema: Option<PhysicalSchema>,
+    #[serde(default)]
+    query_hint: Option<String>,
+    #[serde(default)]
+    focus_objects: Vec<String>,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+    #[serde(default)]
+    include_expressions: bool,
+}
+
+pub fn retrieve_semantic_context_bounded(req_json: &str) -> Result<String, String> {
+    if req_json.len() > MAX_WASM_INPUT_BYTES {
+        return Err("WASM_INPUT_TOO_LARGE: request exceeds 1 MiB limit".into());
+    }
+    let req: RetrieveSemanticContextWasmReq = serde_json::from_str(req_json)
+        .map_err(|e| format!("retrieve semantic context json: {e}"))?;
+    let ctx_req = OntologyContextRequest {
+        query_hint: req.query_hint,
+        focus_objects: req.focus_objects,
+        max_bytes: req.max_bytes,
+        include_expressions: req.include_expressions,
+    };
+    if let Some(handle) = req.handle {
+        let slice = SEMANTIC_SESSIONS.with(|cell| {
+            let store = cell.borrow();
+            let snap = store.snapshots.get(&handle).ok_or_else(|| {
+                "SEMANTIC_SNAPSHOT_NOT_FOUND: unknown or evicted handle".to_string()
+            })?;
+            Ok::<_, String>(retrieve_ontology_context(snap, &ctx_req))
+        })?;
+        return serde_json::to_string(&slice).map_err(|e| e.to_string());
+    }
+    if let Some(ont) = req.ontology_snapshot {
+        let schema = req.physical_schema.unwrap_or_default();
+        let snap = prepare_semantic_snapshot(ont, schema, None).map_err(|e| e.to_string())?;
+        let slice = retrieve_ontology_context(&snap, &ctx_req);
+        return serde_json::to_string(&slice).map_err(|e| e.to_string());
+    }
+    Err("retrieveSemanticContext requires `handle` or `ontologySnapshot`".into())
+}
+
 pub fn evict_policy_bounded(req_json: &str) -> Result<String, String> {
     if req_json.len() > MAX_WASM_INPUT_BYTES {
         return Err("WASM_INPUT_TOO_LARGE: request exceeds 1 MiB limit".into());
@@ -1338,6 +1412,20 @@ pub unsafe extern "C" fn sw_wasm_validate_decoupled_mapping(ptr: *const u8, len:
 #[no_mangle]
 pub unsafe extern "C" fn sw_wasm_lower_relational_plan(ptr: *const u8, len: usize) -> i32 {
     run_single_json(ptr, len, lower_relational_plan_bounded)
+}
+
+/// # Safety
+/// `ptr` must point to `len` valid bytes in WASM linear memory.
+#[no_mangle]
+pub unsafe extern "C" fn sw_wasm_import_apache_ossie(ptr: *const u8, len: usize) -> i32 {
+    run_single_json(ptr, len, import_apache_ossie_bounded)
+}
+
+/// # Safety
+/// `ptr` must point to `len` valid bytes in WASM linear memory.
+#[no_mangle]
+pub unsafe extern "C" fn sw_wasm_retrieve_semantic_context(ptr: *const u8, len: usize) -> i32 {
+    run_single_json(ptr, len, retrieve_semantic_context_bounded)
 }
 
 /// # Safety

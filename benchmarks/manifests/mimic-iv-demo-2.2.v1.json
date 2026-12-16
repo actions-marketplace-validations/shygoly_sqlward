@@ -1,0 +1,254 @@
+{
+  "schemaVersion": "mimic-metric-benchmark/v1",
+  "dataset": "physionet-mimic-iv-demo-2.2-hosp",
+  "optInEnv": "SQLWARD_RUN_MIMIC_BENCHMARK",
+  "cacheDirEnv": "SQLWARD_MIMIC_CACHE_DIR",
+  "scopeDisclaimer": "Targeted fixtures evaluate metric review with the approved metric already selected (not natural-language intent resolution) and do not estimate general accuracy across arbitrary workloads.",
+  "files": [
+    {
+      "name": "admissions.csv.gz",
+      "table": "admissions",
+      "url": "https://physionet.org/files/mimic-iv-demo/2.2/hosp/admissions.csv.gz",
+      "sha256": "910b9f160ffdf1e08ea673585393f347c773ccc87d66875c627584a903ae8493"
+    },
+    {
+      "name": "diagnoses_icd.csv.gz",
+      "table": "diagnoses_icd",
+      "url": "https://physionet.org/files/mimic-iv-demo/2.2/hosp/diagnoses_icd.csv.gz",
+      "sha256": "958565670c0b3903c0c12825366dc2bae8561d2d55f16feac0c949dd630ed3e4"
+    },
+    {
+      "name": "transfers.csv.gz",
+      "table": "transfers",
+      "url": "https://physionet.org/files/mimic-iv-demo/2.2/hosp/transfers.csv.gz",
+      "sha256": "41151539886d12d57159b65ffe4d7df5a7ef8ceb7cd113ea9a56fbfbfd78a87c"
+    }
+  ],
+  "catalog": {
+    "version": "mimic-iv-demo-2.2-v1",
+    "relations": {
+      "admissions": {
+        "columns": [
+          "subject_id",
+          "hadm_id",
+          "admittime",
+          "dischtime",
+          "deathtime",
+          "admission_type",
+          "admit_provider_id",
+          "admission_location",
+          "discharge_location",
+          "insurance",
+          "language",
+          "marital_status",
+          "race",
+          "edregtime",
+          "edouttime",
+          "hospital_expire_flag"
+        ],
+        "primaryKey": ["hadm_id"]
+      },
+      "diagnoses_icd": {
+        "columns": ["subject_id", "hadm_id", "seq_num", "icd_code", "icd_version"]
+      },
+      "transfers": {
+        "columns": ["subject_id", "hadm_id", "transfer_id", "eventtype", "careunit", "intime", "outtime"],
+        "primaryKey": ["transfer_id"]
+      }
+    },
+    "relationships": [
+      {
+        "left": { "table": "admissions", "column": "hadm_id" },
+        "right": { "table": "diagnoses_icd", "column": "hadm_id" },
+        "cardinality": "one-to-many"
+      },
+      {
+        "left": { "table": "admissions", "column": "hadm_id" },
+        "right": { "table": "transfers", "column": "hadm_id" },
+        "cardinality": "one-to-many"
+      }
+    ],
+    "metrics": [
+      {
+        "id": "patients",
+        "baseTable": "admissions",
+        "grain": "distinct patient (subject_id)",
+        "dialect": "postgres",
+        "sql": "SELECT COUNT(DISTINCT subject_id) FROM admissions"
+      },
+      {
+        "id": "admissions_with_diagnosis",
+        "baseTable": "admissions",
+        "grain": "distinct admission (hadm_id)",
+        "dialect": "postgres",
+        "sql": "SELECT COUNT(DISTINCT a.hadm_id) FROM admissions a JOIN diagnoses_icd d ON a.hadm_id = d.hadm_id"
+      },
+      {
+        "id": "primary_diagnoses",
+        "baseTable": "diagnoses_icd",
+        "grain": "primary diagnosis row (seq_num = 1)",
+        "dialect": "postgres",
+        "sql": "SELECT COUNT(*) FROM diagnoses_icd WHERE seq_num = '1'"
+      },
+      {
+        "id": "inpatient_deaths",
+        "baseTable": "admissions",
+        "grain": "distinct admission with inpatient death",
+        "dialect": "postgres",
+        "sql": "SELECT COUNT(DISTINCT hadm_id) FROM admissions WHERE hospital_expire_flag = '1'"
+      },
+      {
+        "id": "transfer_encounters",
+        "baseTable": "transfers",
+        "grain": "distinct inpatient admission in transfers",
+        "dialect": "postgres",
+        "sql": "SELECT COUNT(DISTINCT hadm_id) FROM transfers WHERE hadm_id <> ''"
+      },
+      {
+        "id": "cross_month",
+        "baseTable": "admissions",
+        "grain": "distinct admission spanning calendar months",
+        "dialect": "postgres",
+        "sql": "SELECT COUNT(DISTINCT hadm_id) FROM admissions WHERE substr(admittime, 1, 7) <> substr(dischtime, 1, 7)"
+      },
+      {
+        "id": "icu_patients",
+        "baseTable": "transfers",
+        "grain": "distinct ICU patient across MICU and MICU/SICU",
+        "dialect": "postgres",
+        "sql": "SELECT COUNT(DISTINCT subject_id) FROM transfers WHERE careunit IN ('Medical Intensive Care Unit (MICU)', 'Medical/Surgical Intensive Care Unit (MICU/SICU)')"
+      }
+    ]
+  },
+  "counterexamples": [
+    {
+      "metricId": "patients",
+      "description": "Admission count mistakenly used in place of unique patient count",
+      "referenceSql": "SELECT COUNT(DISTINCT subject_id) FROM admissions",
+      "expectedReferenceValue": 100,
+      "counterexampleSql": "SELECT COUNT(DISTINCT hadm_id) FROM admissions",
+      "expectedCounterexampleValue": 275,
+      "expectedDiagnosticCodes": ["PROJECTION_DIFFERS"]
+    },
+    {
+      "metricId": "admissions_with_diagnosis",
+      "description": "1:N join fan-out inflates COUNT(*) across diagnosis rows",
+      "referenceSql": "SELECT COUNT(DISTINCT a.hadm_id) FROM admissions a JOIN diagnoses_icd d ON a.hadm_id = d.hadm_id",
+      "expectedReferenceValue": 275,
+      "counterexampleSql": "SELECT COUNT(*) FROM admissions a JOIN diagnoses_icd d ON a.hadm_id = d.hadm_id",
+      "expectedCounterexampleValue": 4506,
+      "expectedDiagnosticCodes": ["FANOUT_RISK"]
+    },
+    {
+      "metricId": "primary_diagnoses",
+      "description": "Missing seq_num = '1' predicate includes secondary diagnoses",
+      "referenceSql": "SELECT COUNT(*) FROM diagnoses_icd WHERE seq_num = '1'",
+      "expectedReferenceValue": 275,
+      "counterexampleSql": "SELECT COUNT(*) FROM diagnoses_icd",
+      "expectedCounterexampleValue": 4506,
+      "expectedDiagnosticCodes": ["PREDICATE_DIFFERS"]
+    },
+    {
+      "metricId": "inpatient_deaths",
+      "description": "Inverted mortality predicate counts survivors instead of deaths",
+      "referenceSql": "SELECT COUNT(DISTINCT hadm_id) FROM admissions WHERE hospital_expire_flag = '1'",
+      "expectedReferenceValue": 15,
+      "counterexampleSql": "SELECT COUNT(DISTINCT hadm_id) FROM admissions WHERE deathtime IS NULL",
+      "expectedCounterexampleValue": 260,
+      "expectedDiagnosticCodes": ["PREDICATE_DIFFERS"]
+    },
+    {
+      "metricId": "transfer_encounters",
+      "description": "Row count on transfers counts all ward movements instead of distinct encounters",
+      "referenceSql": "SELECT COUNT(DISTINCT hadm_id) FROM transfers WHERE hadm_id <> ''",
+      "expectedReferenceValue": 275,
+      "counterexampleSql": "SELECT COUNT(*) FROM transfers",
+      "expectedCounterexampleValue": 1190,
+      "expectedDiagnosticCodes": ["PROJECTION_DIFFERS"]
+    },
+    {
+      "metricId": "cross_month",
+      "description": "Day-level comparison instead of year-month comparison overcounts stays",
+      "referenceSql": "SELECT COUNT(DISTINCT hadm_id) FROM admissions WHERE substr(admittime, 1, 7) <> substr(dischtime, 1, 7)",
+      "expectedReferenceValue": 56,
+      "counterexampleSql": "SELECT COUNT(DISTINCT hadm_id) FROM admissions WHERE substr(admittime, 1, 10) <> substr(dischtime, 1, 10)",
+      "expectedCounterexampleValue": 262,
+      "expectedDiagnosticCodes": ["PREDICATE_DIFFERS"]
+    },
+    {
+      "metricId": "icu_patients",
+      "description": "Narrow MICU-only filter omits MICU/SICU patients",
+      "referenceSql": "SELECT COUNT(DISTINCT subject_id) FROM transfers WHERE careunit IN ('Medical Intensive Care Unit (MICU)', 'Medical/Surgical Intensive Care Unit (MICU/SICU)')",
+      "expectedReferenceValue": 40,
+      "counterexampleSql": "SELECT COUNT(DISTINCT subject_id) FROM transfers WHERE careunit = 'Medical Intensive Care Unit (MICU)'",
+      "expectedCounterexampleValue": 26,
+      "expectedDiagnosticCodes": ["PREDICATE_DIFFERS"]
+    }
+  ],
+  "equivalentControls": [
+    {
+      "id": "patients_table_alias",
+      "metricId": "patients",
+      "description": "Short table alias with qualified column (sqlward#7 regression control)",
+      "sql": "SELECT COUNT(DISTINCT a.subject_id) FROM admissions a",
+      "expectedValue": 100,
+      "expectedReviewStatus": "MATCH"
+    },
+    {
+      "id": "patients_as_alias",
+      "metricId": "patients",
+      "description": "Explicit AS table alias with qualified column",
+      "sql": "SELECT COUNT(DISTINCT x.subject_id) FROM admissions AS x",
+      "expectedValue": 100,
+      "expectedReviewStatus": "MATCH"
+    },
+    {
+      "id": "primary_diagnoses_qualified",
+      "metricId": "primary_diagnoses",
+      "description": "Qualified predicate column with table alias",
+      "sql": "SELECT COUNT(*) FROM diagnoses_icd d WHERE d.seq_num = '1'",
+      "expectedValue": 275,
+      "expectedReviewStatus": "MATCH"
+    },
+    {
+      "id": "inpatient_deaths_qualified",
+      "metricId": "inpatient_deaths",
+      "description": "Qualified column and predicate with AS table alias",
+      "sql": "SELECT COUNT(DISTINCT a.hadm_id) FROM admissions AS a WHERE a.hospital_expire_flag = '1'",
+      "expectedValue": 15,
+      "expectedReviewStatus": "MATCH"
+    },
+    {
+      "id": "patients_cte_conservative",
+      "metricId": "patients",
+      "description": "Numerically equivalent CTE wrapper (conservative static review boundary)",
+      "sql": "WITH base AS (SELECT subject_id FROM admissions) SELECT COUNT(DISTINCT subject_id) FROM base",
+      "expectedValue": 100,
+      "expectedReviewStatus": "REVIEW",
+      "conservativeBoundary": true
+    }
+  ],
+  "boundaryDemonstrations": [
+    {
+      "id": "non_additive_careunit_decomposition",
+      "description": "Summing per-careunit COUNT(DISTINCT subject_id) double-counts patients across units vs union distinct count",
+      "staticSqlDetectable": false,
+      "remediationLayer": "result-layer",
+      "naiveSql": "SELECT SUM(cnt) FROM (SELECT careunit, COUNT(DISTINCT subject_id) AS cnt FROM transfers WHERE careunit IS NOT NULL GROUP BY careunit)",
+      "expectedNaiveValue": 435,
+      "referenceSql": "SELECT COUNT(DISTINCT subject_id) FROM transfers",
+      "expectedReferenceValue": 100
+    },
+    {
+      "id": "incomplete_load_50_admissions_omitted",
+      "description": "Omitting 50 admissions (by descending hadm_id) silently changes COUNT(DISTINCT subject_id) under identical SQL",
+      "staticSqlDetectable": false,
+      "remediationLayer": "connector-layer",
+      "setupSql": "CREATE TEMP TABLE admissions_partial AS SELECT * FROM admissions WHERE hadm_id NOT IN (SELECT hadm_id FROM admissions ORDER BY CAST(hadm_id AS INTEGER) DESC LIMIT 50)",
+      "partialSql": "SELECT COUNT(DISTINCT subject_id) FROM admissions_partial",
+      "expectedPartialValue": 91,
+      "referenceSql": "SELECT COUNT(DISTINCT subject_id) FROM admissions",
+      "expectedReferenceValue": 100
+    }
+  ]
+}

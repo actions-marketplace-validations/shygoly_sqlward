@@ -168,6 +168,18 @@ pub fn profile_omop_lineage(req: &OmopProfileRequest) -> Result<OmopProfileRepor
 }
 
 pub fn analyze_mapping_impact(req: &MappingImpactRequest) -> Result<MappingImpactReport, String> {
+    if req.base_release.cdm_version != "5.4" {
+        return Err(format!(
+            "unsupported base OMOP CDM version '{}'; expected '5.4'",
+            req.base_release.cdm_version
+        ));
+    }
+    if req.head_release.cdm_version != "5.4" {
+        return Err(format!(
+            "unsupported head OMOP CDM version '{}'; expected '5.4'",
+            req.head_release.cdm_version
+        ));
+    }
     let base_map: BTreeMap<&str, &MappingRuleSpec> = req
         .base_release
         .rules

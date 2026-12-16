@@ -8,21 +8,44 @@ pub const ROBOT_LINEAGE_CONTRACT_VERSION: &str = "robot-artifact-lineage/v1";
 pub const PROVENANCE_NON_CAUSAL_NOTE: &str =
     "Static artifact provenance graph only; does not assert physical/causal robot runtime behavior.";
 
+const FUTURE_SKEW_SECONDS: u64 = 60;
+
 const CANONICAL_KINDS: &[&str] = &[
     "Episode",
     "Stream",
+    "DerivedArtifact",
+    "TransformedArtifact",
     "QC",
+    "QCAssessment",
     "Dataset",
+    "DatasetRelease",
+    "ModelArtifact",
     "Checkpoint",
     "Evaluation",
+    "EvaluationRun",
+    "Change",
+    "CalibrationVersion",
+    "SceneAsset",
+    "PolicyAsset",
+    "SqlLineageRef",
 ];
 
 const CANONICAL_RELATIONS: &[&str] = &[
+    "GENERATED_BY",
+    "OBSERVED_IN",
     "DERIVED_FROM",
+    "QC_ASSESSED_BY",
+    "INCLUDED_IN",
     "FILTERED_BY",
     "TRAINED_ON",
     "EVALUATED_ON",
+    "EVALUATED_BY",
     "PRODUCED_BY",
+    "MOTIVATED",
+    "USES_CALIBRATION",
+    "USES_MODEL",
+    "USES_SCENE",
+    "USES_POLICY",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,6 +199,10 @@ pub fn query_robot_impact(query: &RobotImpactQuery) -> Result<RobotImpactResult,
     }
 
     let freshness = match query.now_epoch_sec {
+        Some(now) if snap.captured_at_epoch_sec > now.saturating_add(FUTURE_SKEW_SECONDS) => {
+            diagnostics.push("SNAPSHOT_FUTURE_TIMESTAMP".into());
+            "FUTURE"
+        }
         Some(now) if now.saturating_sub(snap.captured_at_epoch_sec) > snap.max_age_seconds => {
             diagnostics.push("SNAPSHOT_STALE".into());
             "STALE"
@@ -211,7 +238,7 @@ pub fn query_robot_impact(query: &RobotImpactQuery) -> Result<RobotImpactResult,
 
     let status = if fail_closed {
         "REJECTED"
-    } else if freshness == "STALE" {
+    } else if freshness == "STALE" || freshness == "FUTURE" {
         "INCONCLUSIVE"
     } else {
         "OK"

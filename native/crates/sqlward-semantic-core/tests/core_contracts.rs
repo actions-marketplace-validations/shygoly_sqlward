@@ -136,6 +136,8 @@ fn decoupled_ontology_supports_multiple_independent_mappings_and_v1_roundtrip_gu
         schema_version: DECOUPLED_SCHEMA_VERSION.into(),
         ontology_id: "clinical-core".into(),
         version: "1.0.0".into(),
+        default_catalog: None,
+        default_schema: None,
         entities: vec![OntologyEntity {
             entity_id: "Patient".into(),
             name: "Patient".into(),
@@ -148,6 +150,7 @@ fn decoupled_ontology_supports_multiple_independent_mappings_and_v1_roundtrip_gu
             owner_id: Some("Patient".into()),
             object_type: ObjectType::Dimension,
             semantic_type: Some("identifier".into()),
+            value_type: None,
             unit: None,
             max_sensitivity: Some("L3".into()),
             analytics_spec: None,

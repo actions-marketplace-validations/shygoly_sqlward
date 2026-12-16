@@ -11,7 +11,8 @@
 
 use crate::compiler::{
     compile_semantic_query_with, error_result, finalize_compiled_sql, primary_mapping,
-    render_filter_predicate, render_mapping_expr, render_metric_expr, validate_semantic_query,
+    render_filter_predicate, render_formula_expr, render_mapping_expr, render_metric_expr,
+    render_min_records_having, resolve_dimension_aliases, validate_semantic_query, ParamAllocator,
     PreparedSemanticSnapshot,
 };
 use crate::emitter::{
@@ -20,10 +21,11 @@ use crate::emitter::{
 use crate::planner::{CteDefinition, JoinPlanner, StarJoinPlanner};
 use crate::types::{
     AggregationKind, CompileOptions, CompileSemanticResult, FilterRequest, MetricKind, ObjectType,
-    PlanSummary, SemanticDiagnostic, SemanticQuery,
+    PlanSummary, SemanticDiagnostic, SemanticQuery, WeightingMode,
 };
 use serde_json::json;
 use sqlward_policy::m6_policy::TrustedPrincipal;
+use sqlward_semantic_core::formula::parse_metric_formula;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Multi-fact Split-Aggregate-Stitch CTE planner (prevents `1:N` / `N:M` Chasm-Trap fan-out).
@@ -89,6 +91,34 @@ impl MultiFactCtePlanner {
                 &StarJoinPlanner,
                 emitter,
             );
+        }
+
+        // Fail closed if any expanded base metric requires EQUAL_PER_ENTITY two-stage rollup
+        // across a coarser grain than its unitKeyObjectCode.
+        for bm in &seen_base_metrics {
+            if let Some(obj) = snapshot.objects.get(bm) {
+                if let Some(w) = &obj.spec.weighting {
+                    if w.mode == WeightingMode::EqualPerEntity {
+                        let unit_code = w.unit_key_object_code.as_deref().unwrap_or("");
+                        let grouped_at_unit = query
+                            .dimensions
+                            .iter()
+                            .any(|d| d.object_code == unit_code && d.time_grain.is_none());
+                        if !grouped_at_unit {
+                            return error_result(
+                                &dialect,
+                                vec![SemanticDiagnostic::error(
+                                    "MIXED_WEIGHTING_UNITS_UNSUPPORTED",
+                                    format!(
+                                        "EQUAL_PER_ENTITY metric `{bm}` (unitKey `{unit_code}`) cannot be rolled up coarser than unit grain in MULTI_FACT_CTE mode"
+                                    ),
+                                )
+                                .with_object(bm)],
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         let fact_tables: Vec<String> = base_metrics_by_fact.keys().cloned().collect();
@@ -224,6 +254,11 @@ impl MultiFactCtePlanner {
         let spine_dim_aliases: Vec<String> = (0..query.dimensions.len())
             .map(|idx| format!("d{idx}"))
             .collect();
+        let outer_dim_aliases = match resolve_dimension_aliases(&query.dimensions, &query.metrics) {
+            Ok(a) => a,
+            Err(diags) => return error_result(&dialect, diags),
+        };
+        let mut param_alloc = ParamAllocator::new(query.parameter_mode.unwrap_or_default());
 
         for (fact_idx, fact_lt) in fact_tables.iter().enumerate() {
             let base_metrics = &base_metrics_by_fact[fact_lt];
@@ -244,6 +279,19 @@ impl MultiFactCtePlanner {
                             cluster_tables.push(m.logical_table_id.clone());
                         }
                     }
+                    if let Some(w) = &obj.spec.weighting {
+                        if let Some(wobj_code) = w
+                            .weight_object_code
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            used_object_codes.insert(wobj_code.to_string());
+                            if let Some(m) = primary_mapping(snapshot, wobj_code) {
+                                cluster_tables.push(m.logical_table_id.clone());
+                            }
+                        }
+                    }
                 }
             }
 
@@ -252,6 +300,29 @@ impl MultiFactCtePlanner {
                     Ok(p) => p,
                     Err(diags) => return error_result(&dialect, diags),
                 };
+
+            if !join_plan.bridge_weights.is_empty() {
+                for bm in base_metrics {
+                    if snapshot
+                        .objects
+                        .get(bm)
+                        .and_then(|o| o.spec.weighting.as_ref())
+                        .map(|w| w.mode == WeightingMode::EqualPerEntity)
+                        .unwrap_or(false)
+                    {
+                        return error_result(
+                            &dialect,
+                            vec![SemanticDiagnostic::error(
+                                "WEIGHT_UNIT_AMBIGUOUS",
+                                format!(
+                                    "EQUAL_PER_ENTITY metric `{bm}` cannot be combined with a multi-valued BRIDGE join"
+                                ),
+                            )
+                            .with_object(bm)],
+                        );
+                    }
+                }
+            }
 
             for cte in &join_plan.ctes {
                 if hoisted_seen.insert(cte.cte_name.clone()) {
@@ -283,17 +354,31 @@ impl MultiFactCtePlanner {
             }
 
             let fact_alias = format!("f{fact_idx}");
+            let mut having_predicates: Vec<String> = Vec::new();
             for bm in base_metrics {
                 let m_expr = match render_metric_expr(
                     snapshot,
                     bm,
                     &join_plan,
                     emitter,
+                    &mut param_alloc,
                     &mut BTreeSet::new(),
                 ) {
                     Ok(e) => e,
                     Err(diags) => return error_result(&dialect, diags),
                 };
+                if let Some(min_pred) = match render_min_records_having(
+                    snapshot,
+                    bm,
+                    &join_plan,
+                    emitter,
+                    &mut param_alloc,
+                ) {
+                    Ok(p) => p,
+                    Err(diags) => return error_result(&dialect, diags),
+                } {
+                    having_predicates.push(min_pred);
+                }
                 let col_alias = format!("m_{bm}");
                 let agg = snapshot
                     .objects
@@ -309,7 +394,8 @@ impl MultiFactCtePlanner {
 
             let mut where_predicates: Vec<String> = Vec::new();
             for flt in cluster_filters {
-                match render_filter_predicate(snapshot, flt, &join_plan, emitter) {
+                match render_filter_predicate(snapshot, flt, &join_plan, emitter, &mut param_alloc)
+                {
                     Ok(pred) => where_predicates.push(pred),
                     Err(diags) => return error_result(&dialect, diags),
                 }
@@ -327,6 +413,7 @@ impl MultiFactCtePlanner {
                     joins: join_plan.joins,
                     where_predicates,
                     group_by,
+                    having_predicates,
                     order_by: Vec::new(),
                     limit: None,
                 },
@@ -339,10 +426,14 @@ impl MultiFactCtePlanner {
 
         for (dim_idx, dim) in query.dimensions.iter().enumerate() {
             let expr = format!("s.{}", emitter.quote_ident(&spine_dim_aliases[dim_idx]));
-            outer_expr_by_code.insert(dim.object_code.clone(), expr.clone());
+            let alias = outer_dim_aliases[dim_idx].clone();
+            outer_expr_by_code.insert(alias.clone(), expr.clone());
+            outer_expr_by_code
+                .entry(dim.object_code.clone())
+                .or_insert_with(|| expr.clone());
             outer_select_items.push(SelectItem {
                 expr_sql: expr,
-                alias: dim.object_code.clone(),
+                alias,
             });
         }
 
@@ -427,6 +518,7 @@ impl MultiFactCtePlanner {
             plan_summary,
             &used_object_codes,
             &multi_plan.hoisted_ctes,
+            param_alloc.into_params(),
             principal,
             options.compile_mode,
             options.expected_policy_digest.as_deref(),
@@ -460,22 +552,62 @@ fn expand_metric_to_fact_clusters(
     })?;
 
     if obj.spec.metric_kind == Some(MetricKind::Derived) {
-        let num = obj.spec.numerator_object_code.as_deref().ok_or_else(|| {
-            vec![SemanticDiagnostic::error(
-                "INVALID_DERIVED_METRIC",
-                format!("DERIVED metric `{obj_code}` missing numeratorObjectCode"),
-            )
-            .with_object(obj_code)]
-        })?;
-        let den = obj.spec.denominator_object_code.as_deref().ok_or_else(|| {
-            vec![SemanticDiagnostic::error(
-                "INVALID_DERIVED_METRIC",
-                format!("DERIVED metric `{obj_code}` missing denominatorObjectCode"),
-            )
-            .with_object(obj_code)]
-        })?;
-        expand_metric_to_fact_clusters(snapshot, num, by_fact, seen_base, used_objects, visiting)?;
-        expand_metric_to_fact_clusters(snapshot, den, by_fact, seen_base, used_objects, visiting)?;
+        if let Some(formula) = obj
+            .spec
+            .formula
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let ast = parse_metric_formula(formula).map_err(|msg| {
+                vec![SemanticDiagnostic::error(
+                    "INVALID_METRIC_FORMULA",
+                    format!("DERIVED metric `{obj_code}` has invalid formula `{formula}`: {msg}"),
+                )
+                .with_object(obj_code)]
+            })?;
+            for dep in ast.referenced_metrics() {
+                expand_metric_to_fact_clusters(
+                    snapshot,
+                    &dep,
+                    by_fact,
+                    seen_base,
+                    used_objects,
+                    visiting,
+                )?;
+            }
+        } else {
+            let num = obj.spec.numerator_object_code.as_deref().ok_or_else(|| {
+                vec![SemanticDiagnostic::error(
+                    "INVALID_DERIVED_METRIC",
+                    format!("DERIVED metric `{obj_code}` missing numeratorObjectCode"),
+                )
+                .with_object(obj_code)]
+            })?;
+            let den = obj.spec.denominator_object_code.as_deref().ok_or_else(|| {
+                vec![SemanticDiagnostic::error(
+                    "INVALID_DERIVED_METRIC",
+                    format!("DERIVED metric `{obj_code}` missing denominatorObjectCode"),
+                )
+                .with_object(obj_code)]
+            })?;
+            expand_metric_to_fact_clusters(
+                snapshot,
+                num,
+                by_fact,
+                seen_base,
+                used_objects,
+                visiting,
+            )?;
+            expand_metric_to_fact_clusters(
+                snapshot,
+                den,
+                by_fact,
+                seen_base,
+                used_objects,
+                visiting,
+            )?;
+        }
     } else if let Some(mapping) = primary_mapping(snapshot, obj_code) {
         if seen_base.insert(obj_code.to_string()) {
             by_fact
@@ -551,13 +683,32 @@ fn render_outer_metric_expr(
     })?;
 
     let expr = if obj.spec.metric_kind == Some(MetricKind::Derived) {
-        let num_code = obj.spec.numerator_object_code.as_deref().unwrap();
-        let den_code = obj.spec.denominator_object_code.as_deref().unwrap();
-        let num_sql =
-            render_outer_metric_expr(snapshot, num_code, base_metric_owner, emitter, visiting)?;
-        let den_sql =
-            render_outer_metric_expr(snapshot, den_code, base_metric_owner, emitter, visiting)?;
-        emitter.render_safe_divide(&num_sql, &den_sql)
+        if let Some(formula) = obj
+            .spec
+            .formula
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let ast = parse_metric_formula(formula).map_err(|msg| {
+                vec![SemanticDiagnostic::error(
+                    "INVALID_METRIC_FORMULA",
+                    format!("DERIVED metric `{obj_code}` has invalid formula `{formula}`: {msg}"),
+                )
+                .with_object(obj_code)]
+            })?;
+            render_formula_expr(&ast, emitter, &mut |child_code| {
+                render_outer_metric_expr(snapshot, child_code, base_metric_owner, emitter, visiting)
+            })?
+        } else {
+            let num_code = obj.spec.numerator_object_code.as_deref().unwrap();
+            let den_code = obj.spec.denominator_object_code.as_deref().unwrap();
+            let num_sql =
+                render_outer_metric_expr(snapshot, num_code, base_metric_owner, emitter, visiting)?;
+            let den_sql =
+                render_outer_metric_expr(snapshot, den_code, base_metric_owner, emitter, visiting)?;
+            emitter.render_safe_divide(&num_sql, &den_sql)
+        }
     } else {
         let (fact_alias, col_alias, agg) = base_metric_owner.get(obj_code).ok_or_else(|| {
             vec![SemanticDiagnostic::error(

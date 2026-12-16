@@ -188,3 +188,48 @@ fn parser_enforces_depth_node_and_byte_limits_fail_closed() {
         );
     });
 }
+
+#[test]
+fn window_and_aggregate_filter_where_clauses_preserve_column_lineage() {
+    with_large_stack(|| {
+        let mut catalog: CatalogMap = BTreeMap::new();
+        catalog.insert(
+            "ods.orders".into(),
+            vec![
+                "order_id".into(),
+                "customer_id".into(),
+                "amount".into(),
+                "status".into(),
+            ],
+        );
+        catalog.insert(
+            "dws.win_out".into(),
+            vec!["customer_id".into(), "paid_total".into(), "paid_cnt".into()],
+        );
+        let opts = AnalyzeOptions {
+            catalog: Some(&catalog),
+            default_schema: None,
+            case_sensitive_relations: None,
+        };
+        let sql = "INSERT INTO dws.win_out (customer_id, paid_total, paid_cnt) \
+                   SELECT o.customer_id, \
+                          SUM(o.amount) FILTER (WHERE o.status = 'PAID') OVER (PARTITION BY o.customer_id ORDER BY o.order_id), \
+                          COUNT(*) FILTER (WHERE o.status = 'PAID') \
+                   FROM ods.orders o";
+        let res = analyze_sql_with_options(sql, "postgres", opts).expect("analyze");
+        assert!(
+            res.edges
+                .iter()
+                .any(|e| e.source_column == "status" && e.target_column == "paid_total"),
+            "expected status -> paid_total edge from window FILTER (WHERE ...); edges={:?}",
+            res.edges
+        );
+        assert!(
+            res.edges
+                .iter()
+                .any(|e| e.source_column == "status" && e.target_column == "paid_cnt"),
+            "expected status -> paid_cnt edge from COUNT(*) FILTER (WHERE ...); edges={:?}",
+            res.edges
+        );
+    });
+}

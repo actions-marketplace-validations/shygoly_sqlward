@@ -1906,16 +1906,66 @@ fn walk_columns(
         | Expression::Avg(f)
         | Expression::Min(f)
         | Expression::Max(f)
-        | Expression::ArrayAgg(f) => walk_columns(
-            &f.this,
-            scope,
-            subcols,
-            dialect,
-            opts,
-            mask_here,
-            out,
-            depth + 1,
-        ),
+        | Expression::ArrayAgg(f) => {
+            walk_columns(
+                &f.this,
+                scope,
+                subcols,
+                dialect,
+                opts,
+                mask_here,
+                out,
+                depth + 1,
+            );
+            if let Some(filt) = &f.filter {
+                walk_columns(
+                    filt,
+                    scope,
+                    subcols,
+                    dialect,
+                    opts,
+                    under_mask,
+                    out,
+                    depth + 1,
+                );
+            }
+            for o in &f.order_by {
+                walk_columns(
+                    &o.this,
+                    scope,
+                    subcols,
+                    dialect,
+                    opts,
+                    under_mask,
+                    out,
+                    depth + 1,
+                );
+            }
+            if let Some((hm, _)) = &f.having_max {
+                walk_columns(
+                    hm,
+                    scope,
+                    subcols,
+                    dialect,
+                    opts,
+                    under_mask,
+                    out,
+                    depth + 1,
+                );
+            }
+            if let Some(lim) = &f.limit {
+                walk_columns(
+                    lim,
+                    scope,
+                    subcols,
+                    dialect,
+                    opts,
+                    under_mask,
+                    out,
+                    depth + 1,
+                );
+            }
+        }
         Expression::Count(f) => {
             if let Some(this) = &f.this {
                 walk_columns(
@@ -1925,6 +1975,18 @@ fn walk_columns(
                     dialect,
                     opts,
                     mask_here,
+                    out,
+                    depth + 1,
+                );
+            }
+            if let Some(filt) = &f.filter {
+                walk_columns(
+                    filt,
+                    scope,
+                    subcols,
+                    dialect,
+                    opts,
+                    under_mask,
                     out,
                     depth + 1,
                 );
@@ -2040,6 +2102,20 @@ fn walk_columns(
                     depth + 1,
                 );
             }
+            if let Some(keep) = &wf.keep {
+                for o in &keep.order_by {
+                    walk_columns(
+                        &o.this,
+                        scope,
+                        subcols,
+                        dialect,
+                        opts,
+                        under_mask,
+                        out,
+                        depth + 1,
+                    );
+                }
+            }
         }
         Expression::Window(ws) => {
             for p in &ws.partition_by {
@@ -2153,6 +2229,18 @@ fn walk_columns(
         | Expression::Except(_) => {
             walk_correlated_query(
                 expr,
+                scope,
+                subcols,
+                dialect,
+                opts,
+                under_mask,
+                out,
+                depth + 1,
+            );
+        }
+        Expression::Where(w) => {
+            walk_columns(
+                &w.this,
                 scope,
                 subcols,
                 dialect,

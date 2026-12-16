@@ -1,6 +1,6 @@
 # `@szdatatalk/sqlward-glue`
 
-Bounded Node.js glue layer over the native Rust `sqlward` CLI (`v0.6.1`).
+Bounded Node.js glue layer over the native Rust `sqlward` CLI (`v0.7.0`).
 
 Provides:
 

@@ -21,18 +21,22 @@ fn base_ontology() -> OntologySnapshot {
         schema_version: ONTOLOGY_SCHEMA_VERSION.into(),
         snapshot_id: "hardening-snap".into(),
         dialect: "postgres".into(),
+        default_catalog: None,
+        default_schema: None,
         logical_tables: vec![
             LogicalTable {
                 logical_table_id: "lt_orders".into(),
                 table_role: TableRole::Fact,
                 physical_relation: Some("ods.orders".into()),
                 custom_view_sql: None,
+                logical_size: None,
             },
             LogicalTable {
                 logical_table_id: "lt_customers".into(),
                 table_role: TableRole::Dimension,
                 physical_relation: Some("dim.customers".into()),
                 custom_view_sql: None,
+                logical_size: None,
             },
         ],
         objects: vec![
@@ -40,6 +44,7 @@ fn base_ontology() -> OntologySnapshot {
                 object_code: "revenue".into(),
                 object_type: ObjectType::Metric,
                 max_sensitivity: Some("L1".into()),
+                value_type: None,
                 spec: SemanticObjectSpec {
                     metric_kind: Some(MetricKind::Base),
                     aggregation: Some(AggregationKind::Sum),
@@ -50,6 +55,7 @@ fn base_ontology() -> OntologySnapshot {
                 object_code: "region".into(),
                 object_type: ObjectType::Dimension,
                 max_sensitivity: Some("L1".into()),
+                value_type: None,
                 spec: Default::default(),
             },
         ],
@@ -83,6 +89,8 @@ fn base_ontology() -> OntologySnapshot {
                 right_column: "customer_id".into(),
                 join_type: JoinType::Left,
             }],
+            allocation_weight_column: None,
+            join_cost: None,
         }],
         allowed_functions: vec![],
         extensions: BTreeMap::new(),
@@ -136,6 +144,7 @@ fn rejects_missing_join_key_inconsistent_composite_join_mapping_ambiguity_and_me
         object_code: "m_a".into(),
         object_type: ObjectType::Metric,
         max_sensitivity: None,
+        value_type: None,
         spec: SemanticObjectSpec {
             metric_kind: Some(MetricKind::Derived),
             numerator_object_code: Some("m_b".into()),
@@ -147,6 +156,7 @@ fn rejects_missing_join_key_inconsistent_composite_join_mapping_ambiguity_and_me
         object_code: "m_b".into(),
         object_type: ObjectType::Metric,
         max_sensitivity: None,
+        value_type: None,
         spec: SemanticObjectSpec {
             metric_kind: Some(MetricKind::Derived),
             numerator_object_code: Some("m_a".into()),
@@ -169,6 +179,7 @@ fn strict_executable_write_requires_policy_principal_and_fresh_digest_while_lega
         dimensions: vec![DimensionRequest {
             object_code: "region".into(),
             time_grain: None,
+            output_alias: None,
         }],
         ..Default::default()
     };

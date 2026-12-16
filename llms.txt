@@ -4,7 +4,7 @@
 
 ## Packages & Entry Points
 
-- npm WASM runtime (primary): `@szdatatalk/sqlward` (unscoped alias: `sqlward`)
+- npm WASM runtime (primary): `@szdatatalk/sqlward` (unscoped alias: `sqlward`; zero-Node browser/Edge entry: `@szdatatalk/sqlward/browser`, `sqlward/browser`)
 - npm Zero-compile MCP stdio server: `@szdatatalk/sqlward-mcp` (`npx -y @szdatatalk/sqlward-mcp`)
 - npm Native CLI glue: `@szdatatalk/sqlward-glue`
 - npm TypeScript HTTP SDK: `@szdatatalk/sqlward-sdk`

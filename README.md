@@ -5,7 +5,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-green.svg)](LICENSE)
 
 Offline, deterministic, evidence-aware column-level SQL lineage and security
-guardrail engine — **100% Pure Rust + WebAssembly (`v0.6.1`, zero Python
+guardrail engine — **100% Pure Rust + WebAssembly (`v0.7.0`, zero Python
 runtime)**.
 
 > **Apache-2.0 Open Source · Zero SQL Execution · Zero Python Dependency**
@@ -31,6 +31,9 @@ runtime)**.
   - `control-plane-interop/v1` — allowlist-sanitized telemetry and offline HMAC-SHA256 entitlement verification
 - **Read-only MCP server (`sqlward mcp-stdio`)** and **HTTP API (`sqlward serve`)**
   with bounded worker isolation.
+- **Zero-Node Browser / Web Worker / Edge runtime (`@szdatatalk/sqlward/browser` & `sqlward/browser`)**:
+  conditional `"browser"` export map with zero `node:*`, `Buffer`, or `process` dependencies, supporting `Uint8Array`, `ArrayBuffer`, `WebAssembly.Module`, `Response`, `Promise<Response>`, and `URL`/`string`.
+- **Semantic compiler v0.7 enhancements**: entity-level weighting (`EQUAL_PER_ENTITY` two-stage CTE, `WEIGHTED_BY_COLUMN`), semi-additive/non-additive guards, Kimball `BRIDGE` allocation, Apache Ossie `0.2.x` importer (`importApacheOssieModel`), formula expressions, AST-level `POSITIONAL` parameters (`$1`/`?`), and byte-budgeted `retrieveSemanticContext`.
 
 Review AI-generated metric SQL with `reviewQuery` (WASM or MCP). See the [question-answering example](examples/ai-query-review/README.md) for join grain, metric contracts, repair feedback and catalog candidates.
 
