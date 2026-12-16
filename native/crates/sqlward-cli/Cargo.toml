@@ -18,6 +18,7 @@ sqlward-binding = { workspace = true }
 sqlward-ir = { workspace = true }
 sqlward-lineage = { workspace = true }
 sqlward-policy = { workspace = true }
+sqlward-semantic = { workspace = true }
 sqlward-worker = { path = "../sqlward-worker" }
 serde = { workspace = true }
 serde_json = { workspace = true }

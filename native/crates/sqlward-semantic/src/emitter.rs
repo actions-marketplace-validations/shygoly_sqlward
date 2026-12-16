@@ -1,7 +1,7 @@
 //! `DialectEmitter` extension trait and default OSS emitters (`postgres`, `duckdb`, `mysql`).
 
 use crate::planner::{CteDefinition, JoinStep};
-use crate::types::{SortDirection, TimeGrain};
+use crate::types::{AggregationKind, SortDirection, TimeGrain};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectItem {
@@ -24,7 +24,20 @@ pub struct LogicalQueryPlan {
     pub joins: Vec<JoinStep>,
     pub where_predicates: Vec<String>,
     pub group_by: Vec<String>,
+    pub having_predicates: Vec<String>,
     pub order_by: Vec<OrderByItem>,
+    pub limit: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TwoStageWeightedQueryPlan {
+    pub hoisted_ctes: Vec<CteDefinition>,
+    pub unit_cte_name: String,
+    pub unit_cte_alias: String,
+    pub inner_query: LogicalQueryPlan,
+    pub outer_select_items: Vec<SelectItem>,
+    pub outer_group_by: Vec<String>,
+    pub outer_order_by: Vec<OrderByItem>,
     pub limit: Option<u64>,
 }
 
@@ -55,6 +68,30 @@ pub trait DialectEmitter: Send + Sync {
 
     fn render_null_safe_eq(&self, lhs: &str, rhs: &str) -> String {
         format!("{lhs} IS NOT DISTINCT FROM {rhs}")
+    }
+
+    fn render_param_placeholder(&self, index: usize) -> String {
+        format!("${index}")
+    }
+
+    fn render_filtered_aggregate(
+        &self,
+        agg: AggregationKind,
+        expr_sql: &str,
+        filter_pred_sql: Option<&str>,
+    ) -> String {
+        let base = match agg {
+            AggregationKind::Sum => format!("SUM({expr_sql})"),
+            AggregationKind::Count => format!("COUNT({expr_sql})"),
+            AggregationKind::CountDistinct => format!("COUNT(DISTINCT {expr_sql})"),
+            AggregationKind::Avg => format!("AVG({expr_sql})"),
+            AggregationKind::Min => format!("MIN({expr_sql})"),
+            AggregationKind::Max => format!("MAX({expr_sql})"),
+        };
+        match filter_pred_sql {
+            Some(pred) => format!("{base} FILTER (WHERE {pred})"),
+            None => base,
+        }
     }
 
     fn emit_multi_fact_query(&self, plan: &MultiFactQueryPlan) -> Result<String, String> {
@@ -157,6 +194,64 @@ pub trait DialectEmitter: Send + Sync {
         Ok(out)
     }
 
+    fn emit_two_stage_weighted_query(
+        &self,
+        plan: &TwoStageWeightedQueryPlan,
+    ) -> Result<String, String> {
+        let mut cte_clauses: Vec<String> = Vec::new();
+        for c in &plan.hoisted_ctes {
+            cte_clauses.push(format!(
+                "{} AS ({})",
+                self.quote_ident(&c.cte_name),
+                c.sql.trim()
+            ));
+        }
+        let inner_sql = self.emit_query(&plan.inner_query)?;
+        cte_clauses.push(format!(
+            "{} AS ({inner_sql})",
+            self.quote_ident(&plan.unit_cte_name)
+        ));
+
+        let mut out = String::new();
+        out.push_str("WITH ");
+        out.push_str(&cte_clauses.join(", "));
+        out.push(' ');
+
+        let select_list: Vec<String> = plan
+            .outer_select_items
+            .iter()
+            .map(|item| format!("{} AS {}", item.expr_sql, self.quote_ident(&item.alias)))
+            .collect();
+        out.push_str("SELECT ");
+        out.push_str(&select_list.join(", "));
+        out.push_str(&format!(
+            " FROM {} AS {}",
+            self.quote_ident(&plan.unit_cte_name),
+            plan.unit_cte_alias
+        ));
+
+        if !plan.outer_group_by.is_empty() {
+            out.push_str(" GROUP BY ");
+            out.push_str(&plan.outer_group_by.join(", "));
+        }
+
+        if !plan.outer_order_by.is_empty() {
+            let ord: Vec<String> = plan
+                .outer_order_by
+                .iter()
+                .map(|o| format!("{} {}", o.expr_sql, o.direction.as_sql()))
+                .collect();
+            out.push_str(" ORDER BY ");
+            out.push_str(&ord.join(", "));
+        }
+
+        if let Some(limit) = plan.limit {
+            out.push_str(&format!(" LIMIT {limit}"));
+        }
+
+        Ok(out)
+    }
+
     fn quote_relation(&self, relation: &str) -> String {
         relation
             .split('.')
@@ -224,6 +319,11 @@ pub trait DialectEmitter: Send + Sync {
         if !plan.group_by.is_empty() {
             out.push_str(" GROUP BY ");
             out.push_str(&plan.group_by.join(", "));
+        }
+
+        if !plan.having_predicates.is_empty() {
+            out.push_str(" HAVING ");
+            out.push_str(&plan.having_predicates.join(" AND "));
         }
 
         if !plan.order_by.is_empty() {
@@ -335,6 +435,30 @@ impl DialectEmitter for MySqlEmitter {
 
     fn render_null_safe_eq(&self, lhs: &str, rhs: &str) -> String {
         format!("{lhs} <=> {rhs}")
+    }
+
+    fn render_param_placeholder(&self, _index: usize) -> String {
+        "?".to_string()
+    }
+
+    fn render_filtered_aggregate(
+        &self,
+        agg: AggregationKind,
+        expr_sql: &str,
+        filter_pred_sql: Option<&str>,
+    ) -> String {
+        let inner = match filter_pred_sql {
+            Some(pred) => format!("CASE WHEN {pred} THEN {expr_sql} END"),
+            None => expr_sql.to_string(),
+        };
+        match agg {
+            AggregationKind::Sum => format!("SUM({inner})"),
+            AggregationKind::Count => format!("COUNT({inner})"),
+            AggregationKind::CountDistinct => format!("COUNT(DISTINCT {inner})"),
+            AggregationKind::Avg => format!("AVG({inner})"),
+            AggregationKind::Min => format!("MIN({inner})"),
+            AggregationKind::Max => format!("MAX({inner})"),
+        }
     }
 
     fn quote_ident(&self, ident: &str) -> String {

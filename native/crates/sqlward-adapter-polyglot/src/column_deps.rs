@@ -6,7 +6,7 @@
 //! unresolved-view/unresolved-column signaling. Never executes SQL.
 
 use crate::parse_expressions_bounded;
-use polyglot_sql::expressions::{Column, Identifier, Select, TableRef, With};
+use polyglot_sql::expressions::{Column, Identifier, Join, JoinKind, Select, TableRef, With};
 use polyglot_sql::traversal::{find_ancestor, ExpressionWalk};
 use polyglot_sql::Expression;
 use sqlward_binding::{fold_ident, graph_ident, RelationBinding, ScopeEnv};
@@ -348,116 +348,356 @@ fn collect_query_deps(
             }
         }
 
-        // 2. JOIN ON
-        for join in &sel.joins {
-            if let Some(on) = &join.on {
-                walk_expr_deps(
-                    on,
-                    &scope,
-                    &dcols,
-                    dialect,
-                    default_schema,
-                    catalog,
-                    via_view,
-                    ColumnDepUsage::Join,
-                    depth,
-                    visiting,
-                    refs_set,
-                    out,
-                );
+        // 2–15. All non-projection clauses (JOIN ON/USING/NATURAL, WHERE, HAVING, QUALIFY,
+        // DISTINCT ON, GROUP BY, named WINDOW, ORDER BY, DISTRIBUTE/CLUSTER/SORT BY,
+        // LIMIT/OFFSET/FETCH/TOP, PREWHERE, CONNECT BY, LATERAL VIEW).
+        walk_select_clause_deps(
+            sel,
+            &scope,
+            &dcols,
+            dialect,
+            default_schema,
+            catalog,
+            via_view,
+            None,
+            depth,
+            visiting,
+            refs_set,
+            out,
+        );
+    }
+}
+
+fn record_rel_column_dep(
+    rel: &RelationBinding,
+    col_name: &str,
+    dcols: &DerivedColMap,
+    via_view: Option<&str>,
+    usage: ColumnDepUsage,
+    refs_set: &mut BTreeSet<PolicyColumnRef>,
+) {
+    let prefix = rel.alias.as_deref().unwrap_or(&rel.fqn);
+    if let Some(mapped) = dcols
+        .get(&format!("{prefix}.{col_name}"))
+        .or_else(|| dcols.get(&format!("{}.{col_name}", rel.fqn)))
+    {
+        for (bt, bc, vv) in mapped {
+            refs_set.insert(PolicyColumnRef {
+                relation: bt.clone(),
+                column: bc.clone(),
+                usage,
+                via_view: vv.clone().or_else(|| via_view.map(str::to_string)),
+            });
+        }
+    } else {
+        refs_set.insert(PolicyColumnRef {
+            relation: rel.fqn.clone(),
+            column: col_name.to_string(),
+            usage,
+            via_view: via_view.map(str::to_string),
+        });
+    }
+}
+
+fn collect_all_joins<'a>(sel: &'a Select) -> Vec<&'a Join> {
+    fn walk_from_joins<'a>(expr: &'a Expression, out: &mut Vec<&'a Join>) {
+        if let Expression::JoinedTable(jt) = expr {
+            walk_from_joins(&jt.left, out);
+            for j in &jt.joins {
+                out.push(j);
+                walk_from_joins(&j.this, out);
             }
         }
-        if let Some(from) = &sel.from {
-            for fe in &from.expressions {
-                if let Expression::JoinedTable(jt) = fe {
-                    for join in &jt.joins {
-                        if let Some(on) = &join.on {
-                            walk_expr_deps(
-                                on,
-                                &scope,
-                                &dcols,
-                                dialect,
-                                default_schema,
-                                catalog,
-                                via_view,
-                                ColumnDepUsage::Join,
-                                depth,
-                                visiting,
-                                refs_set,
-                                out,
-                            );
-                        }
-                    }
+    }
+    let mut joins: Vec<&'a Join> = Vec::new();
+    if let Some(from) = &sel.from {
+        for fe in &from.expressions {
+            walk_from_joins(fe, &mut joins);
+        }
+    }
+    for j in &sel.joins {
+        joins.push(j);
+        walk_from_joins(&j.this, &mut joins);
+    }
+    joins
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_select_clause_deps(
+    sel: &Select,
+    scope: &ScopeEnv,
+    dcols: &DerivedColMap,
+    dialect: &str,
+    default_schema: Option<&str>,
+    catalog: &ColumnAclCatalog,
+    via_view: Option<&str>,
+    usage_override: Option<ColumnDepUsage>,
+    depth: usize,
+    visiting: &mut BTreeSet<String>,
+    refs_set: &mut BTreeSet<PolicyColumnRef>,
+    out: &mut ColumnDepExtraction,
+) {
+    let u = |default: ColumnDepUsage| usage_override.unwrap_or(default);
+
+    // JOIN ON, MATCH_CONDITION, PIVOTS, USING (...), and NATURAL JOIN
+    let mut has_natural_join = false;
+    for join in collect_all_joins(sel) {
+        if let Some(on) = &join.on {
+            walk_expr_deps(
+                on,
+                scope,
+                dcols,
+                dialect,
+                default_schema,
+                catalog,
+                via_view,
+                u(ColumnDepUsage::Join),
+                depth,
+                visiting,
+                refs_set,
+                out,
+            );
+        }
+        if let Some(mc) = &join.match_condition {
+            walk_expr_deps(
+                mc,
+                scope,
+                dcols,
+                dialect,
+                default_schema,
+                catalog,
+                via_view,
+                u(ColumnDepUsage::Join),
+                depth,
+                visiting,
+                refs_set,
+                out,
+            );
+        }
+        for pv in &join.pivots {
+            walk_expr_deps(
+                pv,
+                scope,
+                dcols,
+                dialect,
+                default_schema,
+                catalog,
+                via_view,
+                u(ColumnDepUsage::Join),
+                depth,
+                visiting,
+                refs_set,
+                out,
+            );
+        }
+        for using_id in &join.using {
+            let target = norm_ident(using_id, dialect);
+            let target_lower = target.to_ascii_lowercase();
+            let mut matched_any = false;
+            for rel in scope.relations() {
+                let cols = rel
+                    .columns
+                    .as_ref()
+                    .or_else(|| catalog.get_table_columns(&rel.fqn));
+                let Some(cols) = cols else {
+                    out.unresolved_column = true;
+                    continue;
+                };
+                if let Some(found) = cols.iter().find(|c| c.to_ascii_lowercase() == target_lower) {
+                    matched_any = true;
+                    record_rel_column_dep(
+                        rel,
+                        found,
+                        dcols,
+                        via_view,
+                        u(ColumnDepUsage::Join),
+                        refs_set,
+                    );
+                }
+            }
+            if !matched_any {
+                out.unresolved_column = true;
+            }
+        }
+        if matches!(
+            join.kind,
+            JoinKind::Natural
+                | JoinKind::NaturalLeft
+                | JoinKind::NaturalRight
+                | JoinKind::NaturalFull
+        ) {
+            has_natural_join = true;
+        }
+    }
+    if has_natural_join {
+        let mut by_col: BTreeMap<String, Vec<(&RelationBinding, String)>> = BTreeMap::new();
+        for rel in scope.relations() {
+            let cols = rel
+                .columns
+                .as_ref()
+                .or_else(|| catalog.get_table_columns(&rel.fqn));
+            let Some(cols) = cols else {
+                out.unresolved_column = true;
+                continue;
+            };
+            for c in cols {
+                by_col
+                    .entry(c.to_ascii_lowercase())
+                    .or_default()
+                    .push((rel, c.clone()));
+            }
+        }
+        for owners in by_col.values() {
+            if owners.len() >= 2 {
+                for (rel, orig_col) in owners {
+                    record_rel_column_dep(
+                        rel,
+                        orig_col,
+                        dcols,
+                        via_view,
+                        u(ColumnDepUsage::Join),
+                        refs_set,
+                    );
                 }
             }
         }
+    }
 
-        // 3. WHERE / HAVING predicates
-        if let Some(w) = &sel.where_clause {
+    // PREWHERE / WHERE / HAVING / QUALIFY predicates
+    if let Some(pw) = &sel.prewhere {
+        walk_expr_deps(
+            pw,
+            scope,
+            dcols,
+            dialect,
+            default_schema,
+            catalog,
+            via_view,
+            u(ColumnDepUsage::Filter),
+            depth,
+            visiting,
+            refs_set,
+            out,
+        );
+    }
+    if let Some(w) = &sel.where_clause {
+        walk_expr_deps(
+            &w.this,
+            scope,
+            dcols,
+            dialect,
+            default_schema,
+            catalog,
+            via_view,
+            u(ColumnDepUsage::Filter),
+            depth,
+            visiting,
+            refs_set,
+            out,
+        );
+    }
+    if let Some(h) = &sel.having {
+        walk_expr_deps(
+            &h.this,
+            scope,
+            dcols,
+            dialect,
+            default_schema,
+            catalog,
+            via_view,
+            u(ColumnDepUsage::Filter),
+            depth,
+            visiting,
+            refs_set,
+            out,
+        );
+    }
+    if let Some(q) = &sel.qualify {
+        walk_expr_deps(
+            &q.this,
+            scope,
+            dcols,
+            dialect,
+            default_schema,
+            catalog,
+            via_view,
+            u(ColumnDepUsage::Filter),
+            depth,
+            visiting,
+            refs_set,
+            out,
+        );
+    }
+
+    // DISTINCT ON
+    if let Some(dist_on) = &sel.distinct_on {
+        for e in dist_on {
             walk_expr_deps(
-                &w.this,
-                &scope,
-                &dcols,
+                e,
+                scope,
+                dcols,
                 dialect,
                 default_schema,
                 catalog,
                 via_view,
-                ColumnDepUsage::Filter,
+                u(ColumnDepUsage::GroupBy),
                 depth,
                 visiting,
                 refs_set,
                 out,
             );
         }
-        if let Some(h) = &sel.having {
+    }
+
+    // GROUP BY
+    if let Some(gb) = &sel.group_by {
+        for e in &gb.expressions {
             walk_expr_deps(
-                &h.this,
-                &scope,
-                &dcols,
+                e,
+                scope,
+                dcols,
                 dialect,
                 default_schema,
                 catalog,
                 via_view,
-                ColumnDepUsage::Filter,
+                u(ColumnDepUsage::GroupBy),
                 depth,
                 visiting,
                 refs_set,
                 out,
             );
         }
+    }
 
-        // 4. GROUP BY
-        if let Some(gb) = &sel.group_by {
-            for e in &gb.expressions {
+    // Named WINDOW clauses: WINDOW w AS (PARTITION BY ... ORDER BY ...)
+    if let Some(windows) = &sel.windows {
+        for nw in windows {
+            for p in &nw.spec.partition_by {
                 walk_expr_deps(
-                    e,
-                    &scope,
-                    &dcols,
+                    p,
+                    scope,
+                    dcols,
                     dialect,
                     default_schema,
                     catalog,
                     via_view,
-                    ColumnDepUsage::GroupBy,
+                    u(ColumnDepUsage::Window),
                     depth,
                     visiting,
                     refs_set,
                     out,
                 );
             }
-        }
-
-        // 5. ORDER BY
-        if let Some(ob) = &sel.order_by {
-            for o in &ob.expressions {
+            for o in &nw.spec.order_by {
                 walk_expr_deps(
                     &o.this,
-                    &scope,
-                    &dcols,
+                    scope,
+                    dcols,
                     dialect,
                     default_schema,
                     catalog,
                     via_view,
-                    ColumnDepUsage::OrderBy,
+                    u(ColumnDepUsage::Window),
                     depth,
                     visiting,
                     refs_set,
@@ -465,6 +705,218 @@ fn collect_query_deps(
                 );
             }
         }
+    }
+
+    // ORDER BY / DISTRIBUTE BY / CLUSTER BY / SORT BY
+    if let Some(ob) = &sel.order_by {
+        for o in &ob.expressions {
+            walk_expr_deps(
+                &o.this,
+                scope,
+                dcols,
+                dialect,
+                default_schema,
+                catalog,
+                via_view,
+                u(ColumnDepUsage::OrderBy),
+                depth,
+                visiting,
+                refs_set,
+                out,
+            );
+        }
+    }
+    if let Some(db) = &sel.distribute_by {
+        for e in &db.expressions {
+            walk_expr_deps(
+                e,
+                scope,
+                dcols,
+                dialect,
+                default_schema,
+                catalog,
+                via_view,
+                u(ColumnDepUsage::GroupBy),
+                depth,
+                visiting,
+                refs_set,
+                out,
+            );
+        }
+    }
+    if let Some(cb) = &sel.cluster_by {
+        for o in &cb.expressions {
+            walk_expr_deps(
+                &o.this,
+                scope,
+                dcols,
+                dialect,
+                default_schema,
+                catalog,
+                via_view,
+                u(ColumnDepUsage::OrderBy),
+                depth,
+                visiting,
+                refs_set,
+                out,
+            );
+        }
+    }
+    if let Some(sb) = &sel.sort_by {
+        for o in &sb.expressions {
+            walk_expr_deps(
+                &o.this,
+                scope,
+                dcols,
+                dialect,
+                default_schema,
+                catalog,
+                via_view,
+                u(ColumnDepUsage::OrderBy),
+                depth,
+                visiting,
+                refs_set,
+                out,
+            );
+        }
+    }
+
+    // LIMIT / OFFSET / LIMIT BY / FETCH / TOP (can contain scalar subqueries!)
+    if let Some(lim) = &sel.limit {
+        walk_expr_deps(
+            &lim.this,
+            scope,
+            dcols,
+            dialect,
+            default_schema,
+            catalog,
+            via_view,
+            u(ColumnDepUsage::Filter),
+            depth,
+            visiting,
+            refs_set,
+            out,
+        );
+    }
+    if let Some(off) = &sel.offset {
+        walk_expr_deps(
+            &off.this,
+            scope,
+            dcols,
+            dialect,
+            default_schema,
+            catalog,
+            via_view,
+            u(ColumnDepUsage::Filter),
+            depth,
+            visiting,
+            refs_set,
+            out,
+        );
+    }
+    if let Some(lb) = &sel.limit_by {
+        for e in lb {
+            walk_expr_deps(
+                e,
+                scope,
+                dcols,
+                dialect,
+                default_schema,
+                catalog,
+                via_view,
+                u(ColumnDepUsage::GroupBy),
+                depth,
+                visiting,
+                refs_set,
+                out,
+            );
+        }
+    }
+    if let Some(ft) = &sel.fetch {
+        if let Some(cnt) = &ft.count {
+            walk_expr_deps(
+                cnt,
+                scope,
+                dcols,
+                dialect,
+                default_schema,
+                catalog,
+                via_view,
+                u(ColumnDepUsage::Filter),
+                depth,
+                visiting,
+                refs_set,
+                out,
+            );
+        }
+    }
+    if let Some(top) = &sel.top {
+        walk_expr_deps(
+            &top.this,
+            scope,
+            dcols,
+            dialect,
+            default_schema,
+            catalog,
+            via_view,
+            u(ColumnDepUsage::Filter),
+            depth,
+            visiting,
+            refs_set,
+            out,
+        );
+    }
+
+    // Oracle START WITH / CONNECT BY
+    if let Some(conn) = &sel.connect {
+        if let Some(start) = &conn.start {
+            walk_expr_deps(
+                start,
+                scope,
+                dcols,
+                dialect,
+                default_schema,
+                catalog,
+                via_view,
+                u(ColumnDepUsage::Filter),
+                depth,
+                visiting,
+                refs_set,
+                out,
+            );
+        }
+        walk_expr_deps(
+            &conn.connect,
+            scope,
+            dcols,
+            dialect,
+            default_schema,
+            catalog,
+            via_view,
+            u(ColumnDepUsage::Filter),
+            depth,
+            visiting,
+            refs_set,
+            out,
+        );
+    }
+
+    // Hive/Spark LATERAL VIEW
+    for lv in &sel.lateral_views {
+        walk_expr_deps(
+            &lv.this,
+            scope,
+            dcols,
+            dialect,
+            default_schema,
+            catalog,
+            via_view,
+            u(ColumnDepUsage::Projection),
+            depth,
+            visiting,
+            refs_set,
+            out,
+        );
     }
 }
 
@@ -928,95 +1380,25 @@ fn register_view_expansion(
             out,
         );
 
-        // Any WHERE / JOIN / HAVING / GROUP BY / ORDER BY inside the view definition
-        // always influences rows returned by the view -> record as ViewInternal dependency!
+        // Any non-projection clause inside the view definition (JOIN ON/USING/NATURAL,
+        // WHERE, HAVING, QUALIFY, DISTINCT ON, GROUP BY, named WINDOW, ORDER BY,
+        // DISTRIBUTE/CLUSTER/SORT BY, LIMIT/OFFSET/FETCH/TOP, PREWHERE, CONNECT BY, LATERAL VIEW)
+        // influences rows returned by the view -> record as ViewInternal dependency!
         let mut internal_refs = BTreeSet::new();
-        for join in &sel.joins {
-            if let Some(on) = &join.on {
-                walk_expr_deps(
-                    on,
-                    &body_scope,
-                    &body_dcols,
-                    dialect,
-                    default_schema,
-                    catalog,
-                    Some(view_fqn),
-                    ColumnDepUsage::ViewInternal,
-                    depth,
-                    visiting,
-                    &mut internal_refs,
-                    out,
-                );
-            }
-        }
-        if let Some(w) = &sel.where_clause {
-            walk_expr_deps(
-                &w.this,
-                &body_scope,
-                &body_dcols,
-                dialect,
-                default_schema,
-                catalog,
-                Some(view_fqn),
-                ColumnDepUsage::ViewInternal,
-                depth,
-                visiting,
-                &mut internal_refs,
-                out,
-            );
-        }
-        if let Some(h) = &sel.having {
-            walk_expr_deps(
-                &h.this,
-                &body_scope,
-                &body_dcols,
-                dialect,
-                default_schema,
-                catalog,
-                Some(view_fqn),
-                ColumnDepUsage::ViewInternal,
-                depth,
-                visiting,
-                &mut internal_refs,
-                out,
-            );
-        }
-        if let Some(gb) = &sel.group_by {
-            for e in &gb.expressions {
-                walk_expr_deps(
-                    e,
-                    &body_scope,
-                    &body_dcols,
-                    dialect,
-                    default_schema,
-                    catalog,
-                    Some(view_fqn),
-                    ColumnDepUsage::ViewInternal,
-                    depth,
-                    visiting,
-                    &mut internal_refs,
-                    out,
-                );
-            }
-        }
-        if let Some(ob) = &sel.order_by {
-            for o in &ob.expressions {
-                walk_expr_deps(
-                    &o.this,
-                    &body_scope,
-                    &body_dcols,
-                    dialect,
-                    default_schema,
-                    catalog,
-                    Some(view_fqn),
-                    ColumnDepUsage::ViewInternal,
-                    depth,
-                    visiting,
-                    &mut internal_refs,
-                    out,
-                );
-            }
-        }
+        walk_select_clause_deps(
+            sel,
+            &body_scope,
+            &body_dcols,
+            dialect,
+            default_schema,
+            catalog,
+            Some(view_fqn),
+            Some(ColumnDepUsage::ViewInternal),
+            depth,
+            visiting,
+            &mut internal_refs,
+            out,
+        );
         for r in internal_refs {
             refs_set.insert(PolicyColumnRef {
                 relation: r.relation,
@@ -1144,93 +1526,21 @@ fn register_derived_query(
             out,
         );
 
-        // Capture filters/joins/group/order inside CTE or derived subquery!
-        for join in &sel.joins {
-            if let Some(on) = &join.on {
-                walk_expr_deps(
-                    on,
-                    &body_scope,
-                    &body_dcols,
-                    dialect,
-                    default_schema,
-                    catalog,
-                    via_view,
-                    ColumnDepUsage::Join,
-                    depth,
-                    visiting,
-                    refs_set,
-                    out,
-                );
-            }
-        }
-        if let Some(w) = &sel.where_clause {
-            walk_expr_deps(
-                &w.this,
-                &body_scope,
-                &body_dcols,
-                dialect,
-                default_schema,
-                catalog,
-                via_view,
-                ColumnDepUsage::Filter,
-                depth,
-                visiting,
-                refs_set,
-                out,
-            );
-        }
-        if let Some(h) = &sel.having {
-            walk_expr_deps(
-                &h.this,
-                &body_scope,
-                &body_dcols,
-                dialect,
-                default_schema,
-                catalog,
-                via_view,
-                ColumnDepUsage::Filter,
-                depth,
-                visiting,
-                refs_set,
-                out,
-            );
-        }
-        if let Some(gb) = &sel.group_by {
-            for e in &gb.expressions {
-                walk_expr_deps(
-                    e,
-                    &body_scope,
-                    &body_dcols,
-                    dialect,
-                    default_schema,
-                    catalog,
-                    via_view,
-                    ColumnDepUsage::GroupBy,
-                    depth,
-                    visiting,
-                    refs_set,
-                    out,
-                );
-            }
-        }
-        if let Some(ob) = &sel.order_by {
-            for o in &ob.expressions {
-                walk_expr_deps(
-                    &o.this,
-                    &body_scope,
-                    &body_dcols,
-                    dialect,
-                    default_schema,
-                    catalog,
-                    via_view,
-                    ColumnDepUsage::OrderBy,
-                    depth,
-                    visiting,
-                    refs_set,
-                    out,
-                );
-            }
-        }
+        // Capture all non-projection clauses inside CTE or derived subquery!
+        walk_select_clause_deps(
+            sel,
+            &body_scope,
+            &body_dcols,
+            dialect,
+            default_schema,
+            catalog,
+            via_view,
+            None,
+            depth,
+            visiting,
+            refs_set,
+            out,
+        );
 
         let branch_projs = extract_select_projections(
             sel,
@@ -1363,9 +1673,43 @@ fn expand_star_map(
     catalog: &ColumnAclCatalog,
     out: &mut ColumnDepExtraction,
 ) -> Vec<(String, Vec<(String, String, Option<String>)>)> {
-    let table_qual = match proj {
-        Expression::Star(s) => s.table.as_ref().map(|t| norm_ident(t, dialect)),
-        _ => None,
+    let (table_qual, except_set, replace_map) = match proj {
+        Expression::Star(s) => {
+            let tq = s.table.as_ref().map(|t| norm_ident(t, dialect));
+            let ex: BTreeSet<String> = s
+                .except
+                .as_ref()
+                .map(|v| v.iter().map(|id| norm_ident(id, dialect)).collect())
+                .unwrap_or_default();
+            let mut rep: BTreeMap<String, Vec<(String, String, Option<String>)>> = BTreeMap::new();
+            if let Some(replaces) = &s.replace {
+                for alias_expr in replaces {
+                    let target_col = norm_ident(&alias_expr.alias, dialect);
+                    let mut rep_refs = BTreeSet::new();
+                    for node in polyglot_sql::traversal::ExpressionWalk::dfs(&alias_expr.this) {
+                        if let Expression::Column(col) = node {
+                            resolve_col_ref(
+                                col,
+                                scope,
+                                dcols,
+                                dialect,
+                                None,
+                                ColumnDepUsage::Projection,
+                                &mut rep_refs,
+                                out,
+                            );
+                        }
+                    }
+                    let srcs = rep_refs
+                        .into_iter()
+                        .map(|r| (r.relation, r.column, r.via_view))
+                        .collect();
+                    rep.insert(target_col, srcs);
+                }
+            }
+            (tq, ex, rep)
+        }
+        _ => (None, BTreeSet::new(), BTreeMap::new()),
     };
     let rels: Vec<&RelationBinding> = if let Some(q) = table_qual {
         match scope.resolve_from_alias(&q) {
@@ -1394,11 +1738,18 @@ fn expand_star_map(
         };
         let prefix = rel.alias.as_deref().unwrap_or(&rel.fqn);
         for c in cols {
-            let srcs = dcols
-                .get(&format!("{prefix}.{c}"))
-                .or_else(|| dcols.get(&format!("{}.{c}", rel.fqn)))
-                .cloned()
-                .unwrap_or_else(|| vec![(rel.fqn.clone(), c.clone(), None)]);
+            if except_set.contains(&c) {
+                continue;
+            }
+            let srcs = if let Some(rep_srcs) = replace_map.get(&c) {
+                rep_srcs.clone()
+            } else {
+                dcols
+                    .get(&format!("{prefix}.{c}"))
+                    .or_else(|| dcols.get(&format!("{}.{c}", rel.fqn)))
+                    .cloned()
+                    .unwrap_or_else(|| vec![(rel.fqn.clone(), c.clone(), None)])
+            };
             result.push((c, srcs));
         }
     }
@@ -1639,6 +1990,24 @@ fn walk_expr_deps(
                     out,
                 );
             }
+            if let Some(keep) = &wf.keep {
+                for o in &keep.order_by {
+                    walk_expr_deps(
+                        &o.this,
+                        scope,
+                        dcols,
+                        dialect,
+                        default_schema,
+                        catalog,
+                        via_view,
+                        ColumnDepUsage::Window,
+                        depth + 1,
+                        visiting,
+                        refs_set,
+                        out,
+                    );
+                }
+            }
         }
         Expression::Subquery(sq) => {
             walk_correlated_subquery_deps(
@@ -1809,7 +2178,7 @@ fn walk_correlated_subquery_deps(
 ) {
     let inner_withs = collect_withs(query);
     for sel in collect_selects(query) {
-        let mut child_scope = outer_scope.clone();
+        let mut child_scope = outer_scope.child_correlated_scope();
         let mut child_dcols = outer_dcols.clone();
         for w in &inner_withs {
             register_ctes(
@@ -1868,91 +2237,19 @@ fn walk_correlated_subquery_deps(
                 );
             }
         }
-        if let Some(w) = &sel.where_clause {
-            walk_expr_deps(
-                &w.this,
-                &child_scope,
-                &child_dcols,
-                dialect,
-                default_schema,
-                catalog,
-                via_view,
-                ColumnDepUsage::Filter,
-                depth + 1,
-                visiting,
-                refs_set,
-                out,
-            );
-        }
-        for j in &sel.joins {
-            if let Some(on) = &j.on {
-                walk_expr_deps(
-                    on,
-                    &child_scope,
-                    &child_dcols,
-                    dialect,
-                    default_schema,
-                    catalog,
-                    via_view,
-                    ColumnDepUsage::Join,
-                    depth + 1,
-                    visiting,
-                    refs_set,
-                    out,
-                );
-            }
-        }
-        if let Some(h) = &sel.having {
-            walk_expr_deps(
-                &h.this,
-                &child_scope,
-                &child_dcols,
-                dialect,
-                default_schema,
-                catalog,
-                via_view,
-                ColumnDepUsage::Filter,
-                depth + 1,
-                visiting,
-                refs_set,
-                out,
-            );
-        }
-        if let Some(gb) = &sel.group_by {
-            for e in &gb.expressions {
-                walk_expr_deps(
-                    e,
-                    &child_scope,
-                    &child_dcols,
-                    dialect,
-                    default_schema,
-                    catalog,
-                    via_view,
-                    ColumnDepUsage::GroupBy,
-                    depth + 1,
-                    visiting,
-                    refs_set,
-                    out,
-                );
-            }
-        }
-        if let Some(ob) = &sel.order_by {
-            for o in &ob.expressions {
-                walk_expr_deps(
-                    &o.this,
-                    &child_scope,
-                    &child_dcols,
-                    dialect,
-                    default_schema,
-                    catalog,
-                    via_view,
-                    ColumnDepUsage::OrderBy,
-                    depth + 1,
-                    visiting,
-                    refs_set,
-                    out,
-                );
-            }
-        }
+        walk_select_clause_deps(
+            sel,
+            &child_scope,
+            &child_dcols,
+            dialect,
+            default_schema,
+            catalog,
+            via_view,
+            None,
+            depth + 1,
+            visiting,
+            refs_set,
+            out,
+        );
     }
 }

@@ -1,6 +1,6 @@
 {
   "name": "@szdatatalk/sqlward-mcp",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "mcpName": "io.github.shygoly/sqlward",
   "license": "Apache-2.0",
   "repository": {
@@ -41,7 +41,7 @@
     "access": "public"
   },
   "dependencies": {
-    "@szdatatalk/sqlward": "0.6.1"
+    "@szdatatalk/sqlward": "0.7.0"
   },
   "scripts": {
     "test": "node --test test/mcp.test.mjs"

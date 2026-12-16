@@ -23,6 +23,8 @@ pub struct ScopeEnv {
     by_alias: BTreeMap<String, RelationBinding>,
     relations: Vec<RelationBinding>,
     ctes: BTreeMap<String, RelationBinding>,
+    /// Starting indices in `relations` for nested correlated child scopes (innermost last).
+    scope_boundaries: Vec<usize>,
 }
 
 impl ScopeEnv {
@@ -62,34 +64,46 @@ impl ScopeEnv {
     }
 
     /// Resolve an unqualified column across relations in scope.
-    /// - Single relation in scope: returns that relation.
-    /// - Multiple relations: returns `Some(rel)` ONLY when every relation in scope has known
-    ///   catalog/CTE columns and exactly one contains `col_name` (fail-closed otherwise).
+    /// Searches lexical scope layers from innermost to outermost so an inner subquery's
+    /// FROM table cleanly shadows an outer table of the same name while preserving
+    /// correlated fallback to outer scopes.
+    /// Within each scope layer:
+    /// - Single relation: returns that relation if its catalog is absent (single-table binding)
+    ///   or if its catalog contains `col_name`; if its complete catalog does NOT contain
+    ///   `col_name`, falls back to outer scope layers (for correlated references).
+    /// - Multiple relations: returns `Some(rel)` ONLY when every relation in the layer has known
+    ///   catalog/CTE columns and exactly one contains `col_name` (fail-closed `None` on ambiguity).
     pub fn resolve_unqualified_column(&self, col_name: &str) -> Option<&RelationBinding> {
-        if self.relations.len() == 1 {
-            return Some(&self.relations[0]);
-        }
         if self.relations.is_empty() {
             return None;
         }
-        if !self.relations.iter().all(|r| r.columns.is_some()) {
-            return None;
+        if self.scope_boundaries.is_empty() {
+            return resolve_unqualified_in_slice(&self.relations, col_name, false);
         }
-        let mut matched: Option<&RelationBinding> = None;
-        for rel in &self.relations {
-            if let Some(cols) = &rel.columns {
-                let has_col = cols
-                    .iter()
-                    .any(|c| c == col_name || c.eq_ignore_ascii_case(col_name));
-                if has_col {
-                    if matched.is_some() {
-                        return None; // ambiguous across multiple relations
-                    }
-                    matched = Some(rel);
+        let mut end = self.relations.len();
+        for &start in self.scope_boundaries.iter().rev() {
+            if start < end {
+                let layer = &self.relations[start..end];
+                match resolve_unqualified_in_layer(layer, col_name) {
+                    LayerLookup::Found(rel) => return Some(rel),
+                    LayerLookup::AmbiguousOrIncomplete => return None,
+                    LayerLookup::NotFound => {}
                 }
+                end = start;
             }
         }
-        matched
+        if end > 0 {
+            return resolve_unqualified_in_slice(&self.relations[..end], col_name, false);
+        }
+        None
+    }
+
+    /// Create a correlated child scope inheriting outer relations and CTEs while recording
+    /// a lexical scope boundary so inner FROM relations shadow outer relations on unqualified lookup.
+    pub fn child_correlated_scope(&self) -> Self {
+        let mut child = self.clone();
+        child.scope_boundaries.push(child.relations.len());
+        child
     }
 
     pub fn ctes(&self) -> &BTreeMap<String, RelationBinding> {
@@ -140,6 +154,60 @@ impl ScopeEnv {
 
     pub fn relations(&self) -> &[RelationBinding] {
         &self.relations
+    }
+}
+
+enum LayerLookup<'a> {
+    Found(&'a RelationBinding),
+    NotFound,
+    AmbiguousOrIncomplete,
+}
+
+fn resolve_unqualified_in_layer<'a>(
+    layer: &'a [RelationBinding],
+    col_name: &str,
+) -> LayerLookup<'a> {
+    if layer.is_empty() {
+        return LayerLookup::NotFound;
+    }
+    if !layer.iter().all(|r| r.columns.is_some()) {
+        return if layer.len() == 1 {
+            LayerLookup::Found(&layer[0])
+        } else {
+            LayerLookup::AmbiguousOrIncomplete
+        };
+    }
+    let mut matched: Option<&RelationBinding> = None;
+    for rel in layer {
+        if let Some(cols) = &rel.columns {
+            if cols
+                .iter()
+                .any(|c| c == col_name || c.eq_ignore_ascii_case(col_name))
+            {
+                if matched.is_some() {
+                    return LayerLookup::AmbiguousOrIncomplete;
+                }
+                matched = Some(rel);
+            }
+        }
+    }
+    match matched {
+        Some(rel) => LayerLookup::Found(rel),
+        None => LayerLookup::NotFound,
+    }
+}
+
+fn resolve_unqualified_in_slice<'a>(
+    slice: &'a [RelationBinding],
+    col_name: &str,
+    _allow_fallback: bool,
+) -> Option<&'a RelationBinding> {
+    if slice.len() == 1 {
+        return Some(&slice[0]);
+    }
+    match resolve_unqualified_in_layer(slice, col_name) {
+        LayerLookup::Found(rel) => Some(rel),
+        LayerLookup::NotFound | LayerLookup::AmbiguousOrIncomplete => None,
     }
 }
 

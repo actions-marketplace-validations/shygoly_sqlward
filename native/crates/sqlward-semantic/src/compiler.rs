@@ -1,19 +1,25 @@
 //! Stateless snapshot preparation (`prepare_semantic_snapshot`) and deterministic
 //! semantic query compilation (`compile_semantic_query`, `compile_semantic_query_with`).
 
-use crate::emitter::{default_emitter, DialectEmitter, LogicalQueryPlan, OrderByItem, SelectItem};
+use crate::emitter::{
+    default_emitter, DialectEmitter, LogicalQueryPlan, OrderByItem, SelectItem,
+    TwoStageWeightedQueryPlan,
+};
 use crate::expr::{
     parse_custom_view_sql, qualify_expression_ast, sql_string_literal, validate_expression_columns,
     wrap_value_normalization, ParsedCustomView,
 };
 use crate::multi_fact::MultiFactCtePlanner;
-use crate::planner::{CteDefinition, GraphEdge, JoinPlan, JoinPlanner, StarJoinPlanner};
+use crate::planner::{
+    is_strict_n_to_one_reachable, CteDefinition, GraphEdge, JoinPlan, JoinPlanner, StarJoinPlanner,
+};
 use crate::types::{
-    AggregationKind, CompileMode, CompileOptions, CompileSemanticResult, CompileStatus, FilterOp,
-    FilterRequest, LineageSummary, LogicalTable, MetricKind, ObjectType, OntologySnapshot,
-    PhysicalSchema, PlanSummary, PlannerMode, PolicyDecisionSummary, PolicyEvaluationStatus,
-    PolicyViolation, SemanticDiagnostic, SemanticMapping, SemanticObject, SemanticQuery,
-    ONTOLOGY_SCHEMA_VERSION,
+    Additivity, AggregationKind, CompileMode, CompileOptions, CompileSemanticResult, CompileStatus,
+    DimensionRequest, FilterOp, FilterRequest, InputRequiredHint, LineageSummary, LogicalTable,
+    MetricKind, ObjectType, OntologySnapshot, ParameterMode, PhysicalSchema, PlanSummary,
+    PlannerMode, PolicyDecisionSummary, PolicyEvaluationStatus, PolicyViolation,
+    SemanticDiagnostic, SemanticMapping, SemanticObject, SemanticQuery, SqlParam, TableRole,
+    TimeGrain, WeightingMode, ONTOLOGY_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -25,6 +31,7 @@ use sqlward_policy::m6_policy::{
     PreparedPolicySnapshot, TrustedPrincipal,
 };
 use sqlward_semantic_core::canonical::canonical_sha256_digest;
+use sqlward_semantic_core::formula::{parse_metric_formula, FormulaBinOp, FormulaExpr};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_LOGICAL_TABLES: usize = 256;
@@ -40,6 +47,8 @@ pub const MAX_QUERY_FILTERS: usize = 128;
 pub struct PreparedSemanticSnapshot {
     pub snapshot_id: String,
     pub dialect: String,
+    pub default_catalog: Option<String>,
+    pub default_schema: Option<String>,
     pub snapshot_digest: String,
     pub ontology: OntologySnapshot,
     pub physical_schema: PhysicalSchema,
@@ -83,6 +92,41 @@ impl PreparedSemanticSnapshot {
             object_lineage: self.object_lineage.clone(),
         }
     }
+
+    pub(crate) fn derived_metric_deps(&self, code: &str) -> Vec<String> {
+        let Some(obj) = self.objects.get(code) else {
+            return Vec::new();
+        };
+        derived_deps_for_object(obj)
+    }
+}
+
+pub(crate) fn derived_deps_for_object(obj: &SemanticObject) -> Vec<String> {
+    if obj.spec.metric_kind != Some(MetricKind::Derived) {
+        return Vec::new();
+    }
+    if let Some(formula) = obj
+        .spec
+        .formula
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(ast) = parse_metric_formula(formula) {
+            return ast.referenced_metrics();
+        }
+        return Vec::new();
+    }
+    let mut deps = Vec::new();
+    if let Some(n) = &obj.spec.numerator_object_code {
+        deps.push(n.clone());
+    }
+    if let Some(d) = &obj.spec.denominator_object_code {
+        if !deps.contains(d) {
+            deps.push(d.clone());
+        }
+    }
+    deps
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,15 +157,48 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn find_physical_columns<'a>(
     schema: &'a PhysicalSchema,
     relation: &str,
+    default_catalog: Option<&str>,
+    default_schema: Option<&str>,
 ) -> Option<(&'a str, &'a Vec<String>)> {
     if let Some((k, v)) = schema.get_key_value(relation) {
         return Some((k.as_str(), v));
     }
     let lower = relation.to_ascii_lowercase();
-    schema
+    if let Some(found) = schema
         .iter()
         .find(|(k, _)| k.to_ascii_lowercase() == lower)
         .map(|(k, v)| (k.as_str(), v))
+    {
+        return Some(found);
+    }
+    if !lower.contains('.') {
+        if let Some(ds) = default_schema {
+            let with_schema = format!("{}.{}", ds.to_ascii_lowercase(), lower);
+            if let Some(found) = schema
+                .iter()
+                .find(|(k, _)| k.to_ascii_lowercase() == with_schema)
+                .map(|(k, v)| (k.as_str(), v))
+            {
+                return Some(found);
+            }
+            if let Some(dc) = default_catalog {
+                let with_cat = format!(
+                    "{}.{}.{}",
+                    dc.to_ascii_lowercase(),
+                    ds.to_ascii_lowercase(),
+                    lower
+                );
+                if let Some(found) = schema
+                    .iter()
+                    .find(|(k, _)| k.to_ascii_lowercase() == with_cat)
+                    .map(|(k, v)| (k.as_str(), v))
+                {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Prepare and pre-compile an immutable `OntologySnapshot` v1 against `PhysicalSchema`
@@ -178,6 +255,19 @@ pub fn prepare_semantic_snapshot(
         return Err(PrepareSemanticError { diagnostics });
     }
 
+    let default_catalog = ontology
+        .default_catalog
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let default_schema = ontology
+        .default_schema
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     // 1. Index logical tables & parse customViewSql
     let mut logical_tables: BTreeMap<String, LogicalTable> = BTreeMap::new();
     let mut valid_columns_by_lt: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -185,22 +275,15 @@ pub fn prepare_semantic_snapshot(
     let mut custom_views: BTreeMap<String, ParsedCustomView> = BTreeMap::new();
 
     for lt in &ontology.logical_tables {
-        if logical_tables
-            .insert(lt.logical_table_id.clone(), lt.clone())
-            .is_some()
-        {
-            diagnostics.push(SemanticDiagnostic::error(
-                "DUPLICATE_LOGICAL_TABLE",
-                format!("Duplicate logicalTableId `{}`", lt.logical_table_id),
-            ));
-            continue;
-        }
+        let mut lt_norm = lt.clone();
         if let Some(view_sql) = &lt.custom_view_sql {
             match parse_custom_view_sql(
                 &lt.logical_table_id,
                 view_sql,
                 &physical_schema,
                 &norm_dialect,
+                default_catalog.as_deref(),
+                default_schema.as_deref(),
             ) {
                 Ok(parsed) => {
                     valid_columns_by_lt
@@ -212,12 +295,18 @@ pub fn prepare_semantic_snapshot(
                 Err(mut errs) => diagnostics.append(&mut errs),
             }
         } else if let Some(rel) = &lt.physical_relation {
-            match find_physical_columns(&physical_schema, rel) {
+            match find_physical_columns(
+                &physical_schema,
+                rel,
+                default_catalog.as_deref(),
+                default_schema.as_deref(),
+            ) {
                 Some((canon_rel, cols)) => {
                     let col_set: BTreeSet<String> =
                         cols.iter().map(|c| c.to_ascii_lowercase()).collect();
                     valid_columns_by_lt.insert(lt.logical_table_id.clone(), col_set);
                     display_table_by_lt.insert(lt.logical_table_id.clone(), canon_rel.to_string());
+                    lt_norm.physical_relation = Some(canon_rel.to_string());
                 }
                 None => {
                     diagnostics.push(
@@ -242,6 +331,15 @@ pub fn prepare_semantic_snapshot(
                     "LogicalTable `{}` must specify physicalRelation or customViewSql",
                     lt.logical_table_id
                 ),
+            ));
+        }
+        if logical_tables
+            .insert(lt.logical_table_id.clone(), lt_norm)
+            .is_some()
+        {
+            diagnostics.push(SemanticDiagnostic::error(
+                "DUPLICATE_LOGICAL_TABLE",
+                format!("Duplicate logicalTableId `{}`", lt.logical_table_id),
             ));
         }
     }
@@ -376,8 +474,17 @@ pub fn prepare_semantic_snapshot(
 
     for list in mappings_by_object.values_mut() {
         list.sort_by(|a, b| {
+            let a_size = logical_tables
+                .get(&a.logical_table_id)
+                .and_then(|t| t.logical_size)
+                .unwrap_or(u64::MAX);
+            let b_size = logical_tables
+                .get(&b.logical_table_id)
+                .and_then(|t| t.logical_size)
+                .unwrap_or(u64::MAX);
             b.priority
                 .cmp(&a.priority)
+                .then_with(|| a_size.cmp(&b_size))
                 .then_with(|| a.logical_table_id.cmp(&b.logical_table_id))
         });
     }
@@ -398,7 +505,19 @@ pub fn prepare_semantic_snapshot(
                 let same_target = first.logical_table_id == second.logical_table_id
                     && first.physical_column == second.physical_column
                     && first.expression_sql == second.expression_sql;
-                if !same_target {
+                let distinct_logical_sizes = first.logical_table_id != second.logical_table_id
+                    && match (
+                        logical_tables
+                            .get(&first.logical_table_id)
+                            .and_then(|t| t.logical_size),
+                        logical_tables
+                            .get(&second.logical_table_id)
+                            .and_then(|t| t.logical_size),
+                    ) {
+                        (Some(s1), Some(s2)) => s1 != s2,
+                        _ => false,
+                    };
+                if !same_target && !distinct_logical_sizes {
                     diagnostics.push(
                         SemanticDiagnostic::error(
                             "AMBIGUOUS_SEMANTIC_MAPPING",
@@ -414,34 +533,249 @@ pub fn prepare_semantic_snapshot(
         }
     }
 
-    // Detect recursive derived metric cycles at prepare time
-    detect_derived_metric_cycles(&objects, &mut diagnostics);
-
-    // Propagate derived metric & defaultFilter lineage
-    let mut object_lineage: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Validate additivity, nonAdditiveDimensions, and weighting specifications
     for obj in objects.values() {
-        let mut cols = raw_object_lineage
-            .get(&obj.object_code)
-            .cloned()
-            .unwrap_or_default();
-        if obj.spec.metric_kind == Some(MetricKind::Derived) {
-            for dep_code in [
-                obj.spec.numerator_object_code.as_deref(),
-                obj.spec.denominator_object_code.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
+        for na_dim in &obj.spec.non_additive_dimensions {
+            if !objects.contains_key(na_dim) {
+                diagnostics.push(
+                    SemanticDiagnostic::error(
+                        "UNKNOWN_SEMANTIC_OBJECT",
+                        format!(
+                            "Object `{}` declares unknown nonAdditiveDimension `{na_dim}`",
+                            obj.object_code
+                        ),
+                    )
+                    .with_object(&obj.object_code),
+                );
+            }
+        }
+        if let Some(w) = &obj.spec.weighting {
+            if obj.object_type != ObjectType::Metric {
+                diagnostics.push(
+                    SemanticDiagnostic::error(
+                        "INVALID_WEIGHTING_SPEC",
+                        format!(
+                            "Weighting constraint is only supported on METRIC objects, not `{}`",
+                            obj.object_code
+                        ),
+                    )
+                    .with_object(&obj.object_code),
+                );
+                continue;
+            }
+            if obj.spec.metric_kind == Some(MetricKind::Derived) && w.mode != WeightingMode::Record
             {
-                if let Some(dep_cols) = raw_object_lineage.get(dep_code) {
-                    cols.extend(dep_cols.iter().cloned());
+                diagnostics.push(
+                    SemanticDiagnostic::error(
+                        "INVALID_WEIGHTING_SPEC",
+                        format!(
+                            "DERIVED metric `{}` cannot declare non-RECORD weighting mode `{:?}` directly",
+                            obj.object_code, w.mode
+                        ),
+                    )
+                    .with_object(&obj.object_code),
+                );
+                continue;
+            }
+            match w.mode {
+                WeightingMode::Record => {}
+                WeightingMode::EqualPerEntity => {
+                    let unit_code = w.unit_key_object_code.as_deref().unwrap_or("").trim();
+                    if unit_code.is_empty()
+                        || !objects.contains_key(unit_code)
+                        || !mappings_by_object.contains_key(unit_code)
+                    {
+                        diagnostics.push(
+                            SemanticDiagnostic::error(
+                                "INVALID_WEIGHTING_SPEC",
+                                format!(
+                                    "EQUAL_PER_ENTITY metric `{}` requires a mapped unitKeyObjectCode (got `{unit_code}`)",
+                                    obj.object_code
+                                ),
+                            )
+                            .with_object(&obj.object_code),
+                        );
+                    }
+                    if obj.spec.additivity == Some(Additivity::NonAdditive)
+                        && w.outer_aggregation == Some(AggregationKind::Sum)
+                    {
+                        diagnostics.push(
+                            SemanticDiagnostic::error(
+                                "INVALID_WEIGHTING_SPEC",
+                                format!(
+                                    "NON_ADDITIVE metric `{}` cannot use outerAggregation=SUM in EQUAL_PER_ENTITY weighting",
+                                    obj.object_code
+                                ),
+                            )
+                            .with_object(&obj.object_code),
+                        );
+                    }
+                }
+                WeightingMode::WeightedByColumn => {
+                    let agg = obj.spec.aggregation.unwrap_or(AggregationKind::Sum);
+                    if !matches!(agg, AggregationKind::Avg | AggregationKind::Sum) {
+                        diagnostics.push(
+                            SemanticDiagnostic::error(
+                                "INVALID_WEIGHTING_SPEC",
+                                format!(
+                                    "WEIGHTED_BY_COLUMN metric `{}` only supports AVG or SUM aggregation (got `{agg:?}`)",
+                                    obj.object_code
+                                ),
+                            )
+                            .with_object(&obj.object_code),
+                        );
+                    }
+                    let wcol = w
+                        .weight_column
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let wobj = w
+                        .weight_object_code
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match (wcol, wobj) {
+                        (Some(_), Some(_)) => {
+                            diagnostics.push(
+                                SemanticDiagnostic::error(
+                                    "INVALID_WEIGHTING_SPEC",
+                                    format!(
+                                        "WEIGHTED_BY_COLUMN metric `{}` must specify only one of weightColumn or weightObjectCode, not both",
+                                        obj.object_code
+                                    ),
+                                )
+                                .with_object(&obj.object_code),
+                            );
+                        }
+                        (Some(col), None) => {
+                            if let Some(primary) = mappings_by_object
+                                .get(&obj.object_code)
+                                .and_then(|v| v.first())
+                            {
+                                let norm = col.to_ascii_lowercase();
+                                let col_exists = valid_columns_by_lt
+                                    .get(&primary.logical_table_id)
+                                    .map(|c| c.contains(&norm))
+                                    .unwrap_or(false);
+                                if !col_exists {
+                                    diagnostics.push(
+                                        SemanticDiagnostic::error(
+                                            "INVALID_WEIGHTING_SPEC",
+                                            format!(
+                                                "WEIGHTED_BY_COLUMN metric `{}` references unknown weightColumn `{col}` on `{}`",
+                                                obj.object_code, primary.logical_table_id
+                                            ),
+                                        )
+                                        .with_object(&obj.object_code),
+                                    );
+                                }
+                            }
+                        }
+                        (None, Some(code)) => {
+                            if !objects.contains_key(code) || !mappings_by_object.contains_key(code)
+                            {
+                                diagnostics.push(
+                                    SemanticDiagnostic::error(
+                                        "INVALID_WEIGHTING_SPEC",
+                                        format!(
+                                            "WEIGHTED_BY_COLUMN metric `{}` references unmapped/unknown weightObjectCode `{code}`",
+                                            obj.object_code
+                                        ),
+                                    )
+                                    .with_object(&obj.object_code),
+                                );
+                            }
+                        }
+                        (None, None) => {
+                            diagnostics.push(
+                                SemanticDiagnostic::error(
+                                    "INVALID_WEIGHTING_SPEC",
+                                    format!(
+                                        "WEIGHTED_BY_COLUMN metric `{}` must specify weightColumn or weightObjectCode",
+                                        obj.object_code
+                                    ),
+                                )
+                                .with_object(&obj.object_code),
+                            );
+                        }
+                    }
                 }
             }
         }
-        for df in &obj.spec.default_filters {
-            if let Some(fcols) = raw_object_lineage.get(&df.object_code) {
-                cols.extend(fcols.iter().cloned());
+    }
+
+    // Validate DERIVED metric formulas at prepare time
+    for obj in objects.values() {
+        if let Some(formula) = obj
+            .spec
+            .formula
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match parse_metric_formula(formula) {
+                Ok(ast) => {
+                    for dep in ast.referenced_metrics() {
+                        match objects.get(&dep) {
+                            None => diagnostics.push(
+                                SemanticDiagnostic::error(
+                                    "UNKNOWN_SEMANTIC_OBJECT",
+                                    format!(
+                                        "Formula metric `{}` references unknown child metric `{dep}`",
+                                        obj.object_code
+                                    ),
+                                )
+                                .with_object(&obj.object_code),
+                            ),
+                            Some(dep_obj) if dep_obj.object_type != ObjectType::Metric => {
+                                diagnostics.push(
+                                    SemanticDiagnostic::error(
+                                        "INVALID_METRIC_FORMULA",
+                                        format!(
+                                            "Formula metric `{}` references non-METRIC object `{dep}`",
+                                            obj.object_code
+                                        ),
+                                    )
+                                    .with_object(&obj.object_code),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(msg) => {
+                    diagnostics.push(
+                        SemanticDiagnostic::error(
+                            "INVALID_METRIC_FORMULA",
+                            format!(
+                                "Metric `{}` has invalid formula `{formula}`: {msg}",
+                                obj.object_code
+                            ),
+                        )
+                        .with_object(&obj.object_code),
+                    );
+                }
             }
         }
+    }
+
+    // Detect recursive derived metric cycles at prepare time
+    detect_derived_metric_cycles(&objects, &mut diagnostics);
+
+    // Propagate derived metric (transitively), defaultFilter & weighting lineage
+    let mut object_lineage: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for obj in objects.values() {
+        let mut cols = BTreeSet::new();
+        collect_transitive_object_lineage(
+            &obj.object_code,
+            &objects,
+            &raw_object_lineage,
+            &mappings_by_object,
+            &display_table_by_lt,
+            &mut BTreeSet::new(),
+            &mut cols,
+        );
         object_lineage.insert(obj.object_code.clone(), cols.into_iter().collect());
     }
 
@@ -518,6 +852,64 @@ pub fn prepare_semantic_snapshot(
         if missing_join_key {
             continue;
         }
+        let mut bridge_allocation_weight: Option<(String, String)> = None;
+        let mut from_is_bridge = false;
+        let mut to_is_bridge = false;
+        if let Some(raw_wcol) = &link.allocation_weight_column {
+            let wcol_trimmed = raw_wcol.trim();
+            let wcol_lower = wcol_trimmed.to_ascii_lowercase();
+            from_is_bridge = logical_tables
+                .get(&link.from_logical_table_id)
+                .map(|t| t.table_role == TableRole::Bridge)
+                .unwrap_or(false);
+            to_is_bridge = logical_tables
+                .get(&link.to_logical_table_id)
+                .map(|t| t.table_role == TableRole::Bridge)
+                .unwrap_or(false);
+
+            let bridge_lt_id = if to_is_bridge {
+                Some(link.to_logical_table_id.clone())
+            } else if from_is_bridge {
+                Some(link.from_logical_table_id.clone())
+            } else {
+                None
+            };
+
+            let valid_bridge = bridge_lt_id.as_ref().map(|bid| {
+                !wcol_lower.is_empty()
+                    && valid_columns_by_lt
+                        .get(bid)
+                        .map(|c| c.contains(&wcol_lower))
+                        .unwrap_or(false)
+            });
+
+            if valid_bridge != Some(true) {
+                diagnostics.push(SemanticDiagnostic::error(
+                    "INVALID_BRIDGE_WEIGHT_COLUMN",
+                    format!(
+                        "SemanticLink `{} -> {}` declares allocationWeightColumn `{wcol_trimmed}`, which requires a TableRole::Bridge endpoint owning that column",
+                        link.from_logical_table_id, link.to_logical_table_id
+                    ),
+                ));
+                continue;
+            }
+            bridge_allocation_weight = Some((bridge_lt_id.unwrap(), wcol_trimmed.to_string()));
+        }
+
+        let join_cost = link.join_cost.unwrap_or(1).max(1);
+        // Only permit fan-out traversal when the edge ENTERS the Bridge endpoint owning allocationWeightColumn.
+        let forward_bridge_weight = if !link.cardinality.is_safe_star_join() && to_is_bridge {
+            bridge_allocation_weight.clone()
+        } else {
+            None
+        };
+        let reverse_bridge_weight =
+            if !link.cardinality.inverse().is_safe_star_join() && from_is_bridge {
+                bridge_allocation_weight
+            } else {
+                None
+            };
+
         let forward_on: Vec<(String, String)> = link
             .join_specs
             .iter()
@@ -541,6 +933,8 @@ pub fn prepare_semantic_snapshot(
                 original_cardinality: link.cardinality,
                 join_type,
                 on_conditions: forward_on,
+                join_cost,
+                bridge_allocation_weight: forward_bridge_weight,
             });
 
         join_graph
@@ -555,6 +949,8 @@ pub fn prepare_semantic_snapshot(
                 original_cardinality: link.cardinality,
                 join_type,
                 on_conditions: reverse_on,
+                join_cost,
+                bridge_allocation_weight: reverse_bridge_weight,
             });
     }
 
@@ -609,6 +1005,8 @@ pub fn prepare_semantic_snapshot(
     Ok(PreparedSemanticSnapshot {
         snapshot_id: ontology.snapshot_id.clone(),
         dialect: norm_dialect,
+        default_catalog,
+        default_schema,
         snapshot_digest,
         ontology,
         physical_schema,
@@ -759,18 +1157,143 @@ fn compile_semantic_query_with_all(
         }
     }
 
+    // 2b. Check EQUAL_PER_ENTITY weighting unit consistency & strict N:1 unit-to-dimension safety
+    // Inspect all transitively referenced metrics (including DERIVED numerator/denominator dependencies)
+    // so derived ratios cannot silently bypass EQUAL_PER_ENTITY two-stage lowering.
+    let mut equal_entity_unit_codes: BTreeSet<String> = BTreeSet::new();
+    let mut equal_entity_metrics: Vec<String> = Vec::new();
+    for code in &used_object_codes {
+        if let Some(obj) = snapshot.objects.get(code) {
+            if obj.object_type == ObjectType::Metric {
+                if let Some(w) = &obj.spec.weighting {
+                    if w.mode == WeightingMode::EqualPerEntity {
+                        if let Some(u) = &w.unit_key_object_code {
+                            equal_entity_unit_codes.insert(u.clone());
+                            equal_entity_metrics.push(code.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if equal_entity_unit_codes.len() > 1 {
+        return error_result(
+            &dialect,
+            vec![SemanticDiagnostic::error(
+                "MIXED_WEIGHTING_UNITS_UNSUPPORTED",
+                format!(
+                    "Query mixes incompatible EQUAL_PER_ENTITY weighting units: {}",
+                    equal_entity_unit_codes
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )],
+        );
+    }
+
+    let active_unit_key = equal_entity_unit_codes.into_iter().next();
+    let query_groups_at_unit_grain = active_unit_key
+        .as_ref()
+        .map(|uk| {
+            query
+                .dimensions
+                .iter()
+                .any(|d| d.object_code == *uk && d.time_grain.is_none())
+        })
+        .unwrap_or(false);
+
+    if let Some(unit_code) = &active_unit_key {
+        if !query_groups_at_unit_grain {
+            // Fail closed BEFORE planning if any requested slice dimension cannot be reached via strict 1:1 / N:1 from the fact & weighting unit
+            let anchor_lt = required_fact_tables
+                .first()
+                .or_else(|| required_tables.first())
+                .cloned();
+            let unit_lt = primary_mapping(snapshot, unit_code).map(|m| m.logical_table_id.clone());
+            for dim in &query.dimensions {
+                if let Some(dim_map) = primary_mapping(snapshot, &dim.object_code) {
+                    let dim_lt = &dim_map.logical_table_id;
+                    let ok_from_anchor = anchor_lt
+                        .as_deref()
+                        .map(|a| is_strict_n_to_one_reachable(snapshot, a, dim_lt))
+                        .unwrap_or(false);
+                    let ok_from_unit = unit_lt
+                        .as_deref()
+                        .map(|u| is_strict_n_to_one_reachable(snapshot, u, dim_lt))
+                        .unwrap_or(false);
+                    if !ok_from_anchor || !ok_from_unit {
+                        return error_result(
+                            &dialect,
+                            vec![SemanticDiagnostic::error(
+                                "WEIGHT_UNIT_AMBIGUOUS",
+                                format!(
+                                    "EQUAL_PER_ENTITY weighting unit `{unit_code}` does not have a strict 1:1 / N:1 relationship to slice dimension `{}`: rolling up across a multi-valued dimension would violate equal-weight-per-entity semantics",
+                                    dim.object_code
+                                ),
+                            )
+                            .with_object(&dim.object_code)
+                            .with_details(json!({
+                                "unitKeyObjectCode": unit_code,
+                                "dimension": dim.object_code,
+                                "metrics": equal_entity_metrics,
+                            }))],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // 3. Plan joins via JoinPlanner trait
     let join_plan = match planner.plan(snapshot, &required_fact_tables, &required_tables) {
         Ok(plan) => plan,
         Err(diags) => return error_result(&dialect, diags),
     };
 
+    // 3b. Two-stage EQUAL_PER_ENTITY rollup when query grain is coarser than unitKeyObjectCode
+    let dim_aliases = match resolve_dimension_aliases(&query.dimensions, &query.metrics) {
+        Ok(a) => a,
+        Err(diags) => return error_result(&dialect, diags),
+    };
+    let mut param_alloc = ParamAllocator::new(query.parameter_mode.unwrap_or_default());
+
+    if let Some(unit_code) = &active_unit_key {
+        if !join_plan.bridge_weights.is_empty() {
+            return error_result(
+                &dialect,
+                vec![SemanticDiagnostic::error(
+                    "WEIGHT_UNIT_AMBIGUOUS",
+                    format!(
+                        "EQUAL_PER_ENTITY weighting unit `{unit_code}` cannot be combined with a multi-valued BRIDGE join"
+                    ),
+                )
+                .with_object(unit_code)],
+            );
+        }
+        if !query_groups_at_unit_grain {
+            return compile_two_stage_weighted(
+                snapshot,
+                query,
+                &dim_aliases,
+                unit_code,
+                &join_plan,
+                &used_object_codes,
+                principal,
+                emitter,
+                options,
+            );
+        }
+    }
+
     // 4. Build LogicalQueryPlan with AST-qualified expressions
     let mut select_items: Vec<SelectItem> = Vec::new();
     let mut group_by: Vec<String> = Vec::new();
+    let mut having_predicates: Vec<String> = Vec::new();
     let mut rendered_by_code: BTreeMap<String, String> = BTreeMap::new();
 
-    for dim in &query.dimensions {
+    for (idx, dim) in query.dimensions.iter().enumerate() {
         let base_expr = match render_mapping_expr(snapshot, &dim.object_code, &join_plan, emitter) {
             Ok(e) => e,
             Err(diags) => return error_result(&dialect, diags),
@@ -779,10 +1302,14 @@ fn compile_semantic_query_with_all(
             Some(grain) => emitter.render_time_grain(&base_expr, grain),
             None => base_expr,
         };
-        rendered_by_code.insert(dim.object_code.clone(), dim_expr.clone());
+        let alias = dim_aliases[idx].clone();
+        rendered_by_code.insert(alias.clone(), dim_expr.clone());
+        rendered_by_code
+            .entry(dim.object_code.clone())
+            .or_insert_with(|| dim_expr.clone());
         select_items.push(SelectItem {
             expr_sql: dim_expr.clone(),
-            alias: dim.object_code.clone(),
+            alias,
         });
         if !query.metrics.is_empty() {
             group_by.push(dim_expr);
@@ -795,6 +1322,7 @@ fn compile_semantic_query_with_all(
             metric_code,
             &join_plan,
             emitter,
+            &mut param_alloc,
             &mut BTreeSet::new(),
         ) {
             Ok(e) => e,
@@ -805,11 +1333,23 @@ fn compile_semantic_query_with_all(
             expr_sql: metric_expr,
             alias: metric_code.clone(),
         });
+        if let Some(min_pred) = match render_min_records_having(
+            snapshot,
+            metric_code,
+            &join_plan,
+            emitter,
+            &mut param_alloc,
+        ) {
+            Ok(p) => p,
+            Err(diags) => return error_result(&dialect, diags),
+        } {
+            having_predicates.push(min_pred);
+        }
     }
 
     let mut where_predicates: Vec<String> = Vec::new();
     for flt in &query.filters {
-        match render_filter_predicate(snapshot, flt, &join_plan, emitter) {
+        match render_filter_predicate(snapshot, flt, &join_plan, emitter, &mut param_alloc) {
             Ok(pred) => where_predicates.push(pred),
             Err(diags) => return error_result(&dialect, diags),
         }
@@ -839,6 +1379,7 @@ fn compile_semantic_query_with_all(
         joins: join_plan.joins.clone(),
         where_predicates,
         group_by,
+        having_predicates,
         order_by,
         limit: query.limit,
     };
@@ -867,6 +1408,7 @@ fn compile_semantic_query_with_all(
         plan_summary,
         &used_object_codes,
         &join_plan.ctes,
+        param_alloc.into_params(),
         principal,
         options.compile_mode,
         options.expected_policy_digest.as_deref(),
@@ -881,6 +1423,7 @@ pub(crate) fn finalize_compiled_sql(
     plan_summary: PlanSummary,
     used_object_codes: &BTreeSet<String>,
     custom_view_ctes: &[CteDefinition],
+    params: Vec<SqlParam>,
     principal: Option<&TrustedPrincipal>,
     compile_mode: CompileMode,
     expected_policy_digest: Option<&str>,
@@ -905,7 +1448,7 @@ pub(crate) fn finalize_compiled_sql(
     match build_binding_report(&BindingReportRequest {
         dialect: dialect.clone(),
         sql: rendered_sql.clone(),
-        default_schema: None,
+        default_schema: snapshot.default_schema.clone(),
         catalog_schema: Some(bind_schema),
     }) {
         Err(err) => {
@@ -969,7 +1512,7 @@ pub(crate) fn finalize_compiled_sql(
     let facts = extract_policy_facts_with_catalog(
         &rendered_sql,
         &dialect,
-        None,
+        snapshot.default_schema.as_deref(),
         1_048_576,
         50_000,
         true,
@@ -1050,6 +1593,8 @@ pub(crate) fn finalize_compiled_sql(
                     principal_id: principal.map(|p| p.principal_id.clone()),
                 },
                 diagnostics: Vec::new(),
+                params: Vec::new(),
+                input_required: None,
             };
         }
     }
@@ -1078,6 +1623,8 @@ pub(crate) fn finalize_compiled_sql(
                     principal_id: None,
                 },
                 diagnostics: Vec::new(),
+                params: Vec::new(),
+                input_required: None,
             };
         }
         let eval_input = PolicyEvaluationInput {
@@ -1127,6 +1674,8 @@ pub(crate) fn finalize_compiled_sql(
                     principal_id: principal.map(|p| p.principal_id.clone()),
                 },
                 diagnostics: Vec::new(),
+                params: Vec::new(),
+                input_required: None,
             };
         }
 
@@ -1145,6 +1694,8 @@ pub(crate) fn finalize_compiled_sql(
                 principal_id: principal.map(|p| p.principal_id.clone()),
             },
             diagnostics: Vec::new(),
+            params,
+            input_required: None,
         };
     }
 
@@ -1171,6 +1722,8 @@ pub(crate) fn finalize_compiled_sql(
                 principal_id: principal.map(|p| p.principal_id.clone()),
             },
             diagnostics: Vec::new(),
+            params: Vec::new(),
+            input_required: None,
         };
     }
 
@@ -1189,7 +1742,71 @@ pub(crate) fn finalize_compiled_sql(
             principal_id: principal.map(|p| p.principal_id.clone()),
         },
         diagnostics: Vec::new(),
+        params,
+        input_required: None,
     }
+}
+
+fn collect_transitive_object_lineage(
+    code: &str,
+    objects: &BTreeMap<String, SemanticObject>,
+    raw_object_lineage: &BTreeMap<String, BTreeSet<String>>,
+    mappings_by_object: &BTreeMap<String, Vec<SemanticMapping>>,
+    display_table_by_lt: &BTreeMap<String, String>,
+    visiting: &mut BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    if !visiting.insert(code.to_string()) {
+        return;
+    }
+    if let Some(cols) = raw_object_lineage.get(code) {
+        out.extend(cols.iter().cloned());
+    }
+    if let Some(obj) = objects.get(code) {
+        for dep in derived_deps_for_object(obj) {
+            collect_transitive_object_lineage(
+                &dep,
+                objects,
+                raw_object_lineage,
+                mappings_by_object,
+                display_table_by_lt,
+                visiting,
+                out,
+            );
+        }
+        for df in &obj.spec.default_filters {
+            if let Some(fcols) = raw_object_lineage.get(&df.object_code) {
+                out.extend(fcols.iter().cloned());
+            }
+        }
+        if let Some(w) = &obj.spec.weighting {
+            if let Some(unit_code) = w.unit_key_object_code.as_deref() {
+                if let Some(ucols) = raw_object_lineage.get(unit_code) {
+                    out.extend(ucols.iter().cloned());
+                }
+            }
+            if let Some(wobj_code) = w.weight_object_code.as_deref() {
+                if let Some(wcols) = raw_object_lineage.get(wobj_code) {
+                    out.extend(wcols.iter().cloned());
+                }
+            }
+            if let Some(wcol) = w
+                .weight_column
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(primary) = mappings_by_object.get(code).and_then(|v| v.first()) {
+                    let table_disp = display_table_by_lt
+                        .get(&primary.logical_table_id)
+                        .cloned()
+                        .unwrap_or_else(|| primary.logical_table_id.clone());
+                    out.insert(format!("{table_disp}.{}", wcol.to_ascii_lowercase()));
+                }
+            }
+        }
+    }
+    visiting.remove(code);
 }
 
 fn detect_derived_metric_cycles(
@@ -1213,14 +1830,8 @@ fn dfs_metric_cycle<'a>(
     state.insert(code, 1);
     if let Some(obj) = objects.get(code) {
         if obj.spec.metric_kind == Some(MetricKind::Derived) {
-            for dep in [
-                obj.spec.numerator_object_code.as_deref(),
-                obj.spec.denominator_object_code.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if let Some((k, _)) = objects.get_key_value(dep) {
+            for dep in derived_deps_for_object(obj) {
+                if let Some((k, _)) = objects.get_key_value(&dep) {
                     match state.get(k.as_str()).copied().unwrap_or(0) {
                         1 => {
                             diagnostics.push(
@@ -1243,10 +1854,38 @@ fn dfs_metric_cycle<'a>(
     state.insert(code, 2);
 }
 
+fn build_input_required(diagnostics: &[SemanticDiagnostic]) -> Option<InputRequiredHint> {
+    for d in diagnostics {
+        let field = match d.code.as_str() {
+            "DISALLOWED_DIMENSION" | "NON_CONFORMED_DIMENSION" => "dimensions",
+            "AMBIGUOUS_MULTI_FACT_FILTER" => "filters",
+            "UNKNOWN_SEMANTIC_OBJECT" => "objectCode",
+            _ => continue,
+        };
+        let allowed_candidates = if !d.suggestions.is_empty() {
+            d.suggestions.clone()
+        } else {
+            Vec::new()
+        };
+        return Some(InputRequiredHint {
+            field: d
+                .object_code
+                .clone()
+                .map(|c| format!("{field}:{c}"))
+                .unwrap_or_else(|| field.to_string()),
+            reason_code: d.code.clone(),
+            message: d.message.clone(),
+            allowed_candidates,
+        });
+    }
+    None
+}
+
 pub(crate) fn error_result(
     dialect: &str,
     diagnostics: Vec<SemanticDiagnostic>,
 ) -> CompileSemanticResult {
+    let input_required = build_input_required(&diagnostics);
     CompileSemanticResult {
         status: CompileStatus::Error,
         dialect: dialect.to_string(),
@@ -1262,6 +1901,8 @@ pub(crate) fn error_result(
             principal_id: None,
         },
         diagnostics,
+        params: Vec::new(),
+        input_required,
     }
 }
 
@@ -1335,6 +1976,14 @@ pub(crate) fn validate_semantic_query(
                         }
                     }
                 }
+                // Enforce additivity guardrails (NON_ADDITIVE / SEMI_ADDITIVE), including base metrics inside DERIVED ratios
+                validate_metric_additivity(
+                    snapshot,
+                    query,
+                    m_code,
+                    &mut BTreeSet::new(),
+                    &mut diagnostics,
+                );
             }
         }
     }
@@ -1353,20 +2002,35 @@ pub(crate) fn validate_semantic_query(
     }
 
     for flt in &query.filters {
-        if !snapshot.objects.contains_key(&flt.object_code) {
-            diagnostics.push(
-                SemanticDiagnostic::error(
-                    "UNKNOWN_SEMANTIC_OBJECT",
-                    format!("Unknown filter object `{}`", flt.object_code),
-                )
-                .with_object(&flt.object_code)
-                .with_suggestions(all_dims.clone()),
-            );
+        match snapshot.objects.get(&flt.object_code) {
+            None => {
+                diagnostics.push(
+                    SemanticDiagnostic::error(
+                        "UNKNOWN_SEMANTIC_OBJECT",
+                        format!("Unknown filter object `{}`", flt.object_code),
+                    )
+                    .with_object(&flt.object_code)
+                    .with_suggestions(all_dims.clone()),
+                );
+            }
+            Some(obj) => {
+                if let Some(vt) = obj.value_type.as_deref() {
+                    validate_filter_values_for_type(flt, vt, &mut diagnostics);
+                }
+            }
         }
     }
 
+    let dim_aliases_set: BTreeSet<String> =
+        resolve_dimension_aliases(&query.dimensions, &query.metrics)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+
     for ord in &query.order_by {
-        if !snapshot.objects.contains_key(&ord.object_code) {
+        if !snapshot.objects.contains_key(&ord.object_code)
+            && !dim_aliases_set.contains(&ord.object_code)
+        {
             diagnostics.push(
                 SemanticDiagnostic::error(
                     "UNKNOWN_SEMANTIC_OBJECT",
@@ -1411,38 +2075,65 @@ fn collect_object_requirements(
     })?;
 
     if obj.spec.metric_kind == Some(MetricKind::Derived) {
-        let num = obj.spec.numerator_object_code.as_deref().ok_or_else(|| {
-            vec![SemanticDiagnostic::error(
-                "INVALID_DERIVED_METRIC",
-                format!("DERIVED metric `{obj_code}` missing numeratorObjectCode"),
-            )
-            .with_object(obj_code)]
-        })?;
-        let den = obj.spec.denominator_object_code.as_deref().ok_or_else(|| {
-            vec![SemanticDiagnostic::error(
-                "INVALID_DERIVED_METRIC",
-                format!("DERIVED metric `{obj_code}` missing denominatorObjectCode"),
-            )
-            .with_object(obj_code)]
-        })?;
-        collect_object_requirements(
-            snapshot,
-            num,
-            true,
-            required_fact_tables,
-            required_tables,
-            used_objects,
-            visiting,
-        )?;
-        collect_object_requirements(
-            snapshot,
-            den,
-            true,
-            required_fact_tables,
-            required_tables,
-            used_objects,
-            visiting,
-        )?;
+        if let Some(formula) = obj
+            .spec
+            .formula
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let ast = parse_metric_formula(formula).map_err(|msg| {
+                vec![SemanticDiagnostic::error(
+                    "INVALID_METRIC_FORMULA",
+                    format!("DERIVED metric `{obj_code}` has invalid formula `{formula}`: {msg}"),
+                )
+                .with_object(obj_code)]
+            })?;
+            for dep in ast.referenced_metrics() {
+                collect_object_requirements(
+                    snapshot,
+                    &dep,
+                    true,
+                    required_fact_tables,
+                    required_tables,
+                    used_objects,
+                    visiting,
+                )?;
+            }
+        } else {
+            let num = obj.spec.numerator_object_code.as_deref().ok_or_else(|| {
+                vec![SemanticDiagnostic::error(
+                    "INVALID_DERIVED_METRIC",
+                    format!("DERIVED metric `{obj_code}` missing numeratorObjectCode or formula"),
+                )
+                .with_object(obj_code)]
+            })?;
+            let den = obj.spec.denominator_object_code.as_deref().ok_or_else(|| {
+                vec![SemanticDiagnostic::error(
+                    "INVALID_DERIVED_METRIC",
+                    format!("DERIVED metric `{obj_code}` missing denominatorObjectCode or formula"),
+                )
+                .with_object(obj_code)]
+            })?;
+            collect_object_requirements(
+                snapshot,
+                num,
+                true,
+                required_fact_tables,
+                required_tables,
+                used_objects,
+                visiting,
+            )?;
+            collect_object_requirements(
+                snapshot,
+                den,
+                true,
+                required_fact_tables,
+                required_tables,
+                used_objects,
+                visiting,
+            )?;
+        }
     } else if let Some(mapping) = primary_mapping(snapshot, obj_code) {
         let lt_id = &mapping.logical_table_id;
         required_tables.push(lt_id.clone());
@@ -1467,6 +2158,31 @@ fn collect_object_requirements(
             used_objects,
             visiting,
         )?;
+    }
+
+    if let Some(w) = &obj.spec.weighting {
+        if let Some(unit_code) = w.unit_key_object_code.as_deref() {
+            collect_object_requirements(
+                snapshot,
+                unit_code,
+                false,
+                required_fact_tables,
+                required_tables,
+                used_objects,
+                visiting,
+            )?;
+        }
+        if let Some(wobj_code) = w.weight_object_code.as_deref() {
+            collect_object_requirements(
+                snapshot,
+                wobj_code,
+                false,
+                required_fact_tables,
+                required_tables,
+                used_objects,
+                visiting,
+            )?;
+        }
     }
 
     visiting.remove(obj_code);
@@ -1539,6 +2255,7 @@ pub(crate) fn render_metric_expr(
     obj_code: &str,
     join_plan: &JoinPlan,
     emitter: &dyn DialectEmitter,
+    param_alloc: &mut ParamAllocator,
     visiting: &mut BTreeSet<String>,
 ) -> Result<String, Vec<SemanticDiagnostic>> {
     if !visiting.insert(obj_code.to_string()) {
@@ -1558,29 +2275,149 @@ pub(crate) fn render_metric_expr(
     })?;
 
     let rendered = if obj.spec.metric_kind == Some(MetricKind::Derived) {
-        let num_code = obj.spec.numerator_object_code.as_deref().unwrap();
-        let den_code = obj.spec.denominator_object_code.as_deref().unwrap();
-        let num_sql = render_metric_expr(snapshot, num_code, join_plan, emitter, visiting)?;
-        let den_sql = render_metric_expr(snapshot, den_code, join_plan, emitter, visiting)?;
-        emitter.render_safe_divide(&num_sql, &den_sql)
+        if let Some(formula) = obj
+            .spec
+            .formula
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let ast = parse_metric_formula(formula).map_err(|msg| {
+                vec![SemanticDiagnostic::error(
+                    "INVALID_METRIC_FORMULA",
+                    format!("DERIVED metric `{obj_code}` has invalid formula `{formula}`: {msg}"),
+                )
+                .with_object(obj_code)]
+            })?;
+            render_formula_expr(&ast, emitter, &mut |child_code| {
+                render_metric_expr(
+                    snapshot,
+                    child_code,
+                    join_plan,
+                    emitter,
+                    param_alloc,
+                    visiting,
+                )
+            })?
+        } else {
+            let num_code = obj.spec.numerator_object_code.as_deref().unwrap();
+            let den_code = obj.spec.denominator_object_code.as_deref().unwrap();
+            let num_sql = render_metric_expr(
+                snapshot,
+                num_code,
+                join_plan,
+                emitter,
+                param_alloc,
+                visiting,
+            )?;
+            let den_sql = render_metric_expr(
+                snapshot,
+                den_code,
+                join_plan,
+                emitter,
+                param_alloc,
+                visiting,
+            )?;
+            emitter.render_safe_divide(&num_sql, &den_sql)
+        }
     } else {
+        let agg = obj.spec.aggregation.unwrap_or(AggregationKind::Sum);
         let base_expr = render_mapping_expr(snapshot, obj_code, join_plan, emitter)?;
-        let inner_expr = if obj.spec.default_filters.is_empty() {
-            base_expr
+
+        // P1: Kimball BRIDGE allocation weight enforcement when plan traverses a weighted bridge
+        let bridge_weight_expr: Option<String> = if !join_plan.bridge_weights.is_empty() {
+            if obj.spec.additivity == Some(Additivity::NonAdditive)
+                || !matches!(agg, AggregationKind::Sum | AggregationKind::Avg)
+            {
+                return Err(vec![SemanticDiagnostic::error(
+                    "BRIDGE_WEIGHT_UNSUPPORTED_FOR_METRIC",
+                    format!(
+                        "Metric `{obj_code}` ({agg:?}) cannot be safely allocated across a weighted BRIDGE join"
+                    ),
+                )
+                .with_object(obj_code)]);
+            }
+            let parts: Vec<String> = join_plan
+                .bridge_weights
+                .iter()
+                .map(|(bridge_alias, wcol)| format!("{bridge_alias}.{}", emitter.quote_ident(wcol)))
+                .collect();
+            Some(parts.join(" * "))
+        } else {
+            None
+        };
+
+        let default_pred_sql = if obj.spec.default_filters.is_empty() {
+            None
         } else {
             let mut preds = Vec::new();
             for df in &obj.spec.default_filters {
-                preds.push(render_filter_predicate(snapshot, df, join_plan, emitter)?);
+                preds.push(render_filter_predicate(
+                    snapshot,
+                    df,
+                    join_plan,
+                    emitter,
+                    param_alloc,
+                )?);
             }
-            format!("CASE WHEN {} THEN {base_expr} END", preds.join(" AND "))
+            Some(preds.join(" AND "))
         };
-        match obj.spec.aggregation.unwrap_or(AggregationKind::Sum) {
-            AggregationKind::Sum => format!("SUM({inner_expr})"),
-            AggregationKind::Count => format!("COUNT({inner_expr})"),
-            AggregationKind::CountDistinct => format!("COUNT(DISTINCT {inner_expr})"),
-            AggregationKind::Avg => format!("AVG({inner_expr})"),
-            AggregationKind::Min => format!("MIN({inner_expr})"),
-            AggregationKind::Max => format!("MAX({inner_expr})"),
+
+        if let Some(w) = &obj.spec.weighting {
+            if w.mode == WeightingMode::WeightedByColumn {
+                let col_weight =
+                    render_weight_column_expr(snapshot, obj_code, w, join_plan, emitter)?;
+                let weight_expr = match &bridge_weight_expr {
+                    Some(bw) => format!("({col_weight}) * ({bw})"),
+                    None => col_weight,
+                };
+                let mut cond_parts: Vec<String> = Vec::new();
+                if let Some(pred) = &default_pred_sql {
+                    cond_parts.push(format!("({pred})"));
+                }
+                if w.require_positive_weight {
+                    cond_parts.push(format!("({weight_expr}) > 0"));
+                } else {
+                    cond_parts.push(format!("({weight_expr}) IS NOT NULL"));
+                }
+                cond_parts.push(format!("({base_expr}) IS NOT NULL"));
+                let cond = cond_parts.join(" AND ");
+                match agg {
+                    AggregationKind::Avg => {
+                        let num = format!(
+                            "SUM(CASE WHEN {cond} THEN ({base_expr}) * ({weight_expr}) END)"
+                        );
+                        let den = format!("SUM(CASE WHEN {cond} THEN ({weight_expr}) END)");
+                        emitter.render_safe_divide(&num, &den)
+                    }
+                    AggregationKind::Sum => {
+                        format!("SUM(CASE WHEN {cond} THEN ({base_expr}) * ({weight_expr}) END)")
+                    }
+                    other => {
+                        return Err(vec![SemanticDiagnostic::error(
+                            "INVALID_WEIGHTING_SPEC",
+                            format!(
+                                "WEIGHTED_BY_COLUMN metric `{obj_code}` does not support aggregation `{other:?}`"
+                            ),
+                        )
+                        .with_object(obj_code)]);
+                    }
+                }
+            } else if let Some(bw) = &bridge_weight_expr {
+                render_bridge_weighted_agg(
+                    agg,
+                    &base_expr,
+                    bw,
+                    default_pred_sql.as_deref(),
+                    emitter,
+                )
+            } else {
+                emitter.render_filtered_aggregate(agg, &base_expr, default_pred_sql.as_deref())
+            }
+        } else if let Some(bw) = &bridge_weight_expr {
+            render_bridge_weighted_agg(agg, &base_expr, bw, default_pred_sql.as_deref(), emitter)
+        } else {
+            emitter.render_filtered_aggregate(agg, &base_expr, default_pred_sql.as_deref())
         }
     };
 
@@ -1588,13 +2425,692 @@ pub(crate) fn render_metric_expr(
     Ok(rendered)
 }
 
+fn validate_metric_additivity(
+    snapshot: &PreparedSemanticSnapshot,
+    query: &SemanticQuery,
+    m_code: &str,
+    visited: &mut BTreeSet<String>,
+    diagnostics: &mut Vec<SemanticDiagnostic>,
+) {
+    if !visited.insert(m_code.to_string()) {
+        return;
+    }
+    let Some(obj) = snapshot.objects.get(m_code) else {
+        return;
+    };
+    if obj.spec.metric_kind == Some(MetricKind::Derived) {
+        for dep in derived_deps_for_object(obj) {
+            validate_metric_additivity(snapshot, query, &dep, visited, diagnostics);
+        }
+        return;
+    }
+
+    let agg = obj.spec.aggregation.unwrap_or(AggregationKind::Sum);
+    let w_mode = obj
+        .spec
+        .weighting
+        .as_ref()
+        .map(|w| w.mode)
+        .unwrap_or(WeightingMode::Record);
+    if obj.spec.additivity == Some(Additivity::NonAdditive)
+        && agg == AggregationKind::Sum
+        && w_mode == WeightingMode::Record
+    {
+        diagnostics.push(
+            SemanticDiagnostic::error(
+                "NON_ADDITIVE_SUM_BLOCKED",
+                format!(
+                    "Metric `{m_code}` is declared NON_ADDITIVE and cannot be aggregated with raw SUM"
+                ),
+            )
+            .with_object(m_code),
+        );
+    }
+    if obj.spec.additivity == Some(Additivity::SemiAdditive)
+        && agg == AggregationKind::Sum
+        && !obj.spec.non_additive_dimensions.is_empty()
+    {
+        for na_dim in &obj.spec.non_additive_dimensions {
+            let projected_at_base_grain = query
+                .dimensions
+                .iter()
+                .any(|d| d.object_code == *na_dim && d.time_grain.is_none());
+            let pinned_by_eq = query
+                .filters
+                .iter()
+                .any(|f| f.object_code == *na_dim && f.op == FilterOp::Eq);
+            if !projected_at_base_grain && !pinned_by_eq {
+                diagnostics.push(
+                    SemanticDiagnostic::error(
+                        "SEMI_ADDITIVE_ROLLUP_BLOCKED",
+                        format!(
+                            "SEMI_ADDITIVE metric `{m_code}` cannot be SUM-rolled up across non-additive dimension `{na_dim}`; project `{na_dim}` at base grain or pin it with an EQ filter"
+                        ),
+                    )
+                    .with_object(m_code)
+                    .with_details(json!({
+                        "metric": m_code,
+                        "nonAdditiveDimension": na_dim,
+                    })),
+                );
+            }
+        }
+    }
+}
+
+fn render_bridge_weighted_agg(
+    agg: AggregationKind,
+    base_expr: &str,
+    bridge_weight_expr: &str,
+    default_pred_sql: Option<&str>,
+    emitter: &dyn DialectEmitter,
+) -> String {
+    match agg {
+        AggregationKind::Sum => {
+            let weighted = format!("({base_expr}) * {bridge_weight_expr}");
+            let inner = match default_pred_sql {
+                None => weighted,
+                Some(pred) => format!("CASE WHEN {pred} THEN {weighted} END"),
+            };
+            format!("SUM({inner})")
+        }
+        AggregationKind::Avg => {
+            let mut cond_parts: Vec<String> = Vec::new();
+            if let Some(pred) = default_pred_sql {
+                cond_parts.push(format!("({pred})"));
+            }
+            cond_parts.push(format!("({bridge_weight_expr}) > 0"));
+            cond_parts.push(format!("({base_expr}) IS NOT NULL"));
+            let cond = cond_parts.join(" AND ");
+            let num =
+                format!("SUM(CASE WHEN {cond} THEN ({base_expr}) * ({bridge_weight_expr}) END)");
+            let den = format!("SUM(CASE WHEN {cond} THEN ({bridge_weight_expr}) END)");
+            emitter.render_safe_divide(&num, &den)
+        }
+        other => render_simple_agg(other, base_expr),
+    }
+}
+
+fn render_simple_agg(agg: AggregationKind, inner_expr: &str) -> String {
+    match agg {
+        AggregationKind::Sum => format!("SUM({inner_expr})"),
+        AggregationKind::Count => format!("COUNT({inner_expr})"),
+        AggregationKind::CountDistinct => format!("COUNT(DISTINCT {inner_expr})"),
+        AggregationKind::Avg => format!("AVG({inner_expr})"),
+        AggregationKind::Min => format!("MIN({inner_expr})"),
+        AggregationKind::Max => format!("MAX({inner_expr})"),
+    }
+}
+
+fn render_weight_column_expr(
+    snapshot: &PreparedSemanticSnapshot,
+    metric_code: &str,
+    w: &crate::types::WeightingSpec,
+    join_plan: &JoinPlan,
+    emitter: &dyn DialectEmitter,
+) -> Result<String, Vec<SemanticDiagnostic>> {
+    if let Some(wcol) = w
+        .weight_column
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mapping = primary_mapping(snapshot, metric_code).ok_or_else(|| {
+            vec![SemanticDiagnostic::error(
+                "UNMAPPED_SEMANTIC_OBJECT",
+                format!("Metric `{metric_code}` has no mapping"),
+            )
+            .with_object(metric_code)]
+        })?;
+        let alias = join_plan
+            .table_aliases
+            .get(&mapping.logical_table_id)
+            .ok_or_else(|| {
+                vec![SemanticDiagnostic::error(
+                    "UNPLANNED_LOGICAL_TABLE",
+                    format!(
+                        "Logical table `{}` for `{metric_code}` was not included in join plan",
+                        mapping.logical_table_id
+                    ),
+                )
+                .with_object(metric_code)]
+            })?;
+        return Ok(format!("{alias}.{}", emitter.quote_ident(wcol)));
+    }
+    if let Some(wobj) = w
+        .weight_object_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return render_mapping_expr(snapshot, wobj, join_plan, emitter);
+    }
+    Err(vec![SemanticDiagnostic::error(
+        "INVALID_WEIGHTING_SPEC",
+        format!(
+            "WEIGHTED_BY_COLUMN metric `{metric_code}` missing weightColumn or weightObjectCode"
+        ),
+    )
+    .with_object(metric_code)])
+}
+
+pub(crate) fn render_min_records_having(
+    snapshot: &PreparedSemanticSnapshot,
+    metric_code: &str,
+    join_plan: &JoinPlan,
+    emitter: &dyn DialectEmitter,
+    param_alloc: &mut ParamAllocator,
+) -> Result<Option<String>, Vec<SemanticDiagnostic>> {
+    let Some(obj) = snapshot.objects.get(metric_code) else {
+        return Ok(None);
+    };
+    let Some(min_n) = obj
+        .spec
+        .weighting
+        .as_ref()
+        .and_then(|w| w.min_records_per_unit)
+    else {
+        return Ok(None);
+    };
+    if min_n == 0 {
+        return Ok(None);
+    }
+    let base_expr = render_mapping_expr(snapshot, metric_code, join_plan, emitter)?;
+    let inner_expr = if obj.spec.default_filters.is_empty() {
+        base_expr
+    } else {
+        let mut preds = Vec::new();
+        for df in &obj.spec.default_filters {
+            preds.push(render_filter_predicate(
+                snapshot,
+                df,
+                join_plan,
+                emitter,
+                param_alloc,
+            )?);
+        }
+        format!("CASE WHEN {} THEN {base_expr} END", preds.join(" AND "))
+    };
+    Ok(Some(format!("COUNT({inner_expr}) >= {min_n}")))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_two_stage_weighted(
+    snapshot: &PreparedSemanticSnapshot,
+    query: &SemanticQuery,
+    dim_aliases: &[String],
+    unit_code: &str,
+    join_plan: &JoinPlan,
+    used_object_codes: &BTreeSet<String>,
+    principal: Option<&TrustedPrincipal>,
+    emitter: &dyn DialectEmitter,
+    options: &CompileOptions,
+) -> CompileSemanticResult {
+    let dialect = emitter.dialect_name().to_string();
+    let unit_cte_name = "sw_unit_0".to_string();
+    let unit_cte_alias = "u0".to_string();
+    let mut param_alloc = ParamAllocator::new(query.parameter_mode.unwrap_or_default());
+
+    let mut inner_select: Vec<SelectItem> = Vec::new();
+    let mut inner_group_by: Vec<String> = Vec::new();
+    let mut inner_having: Vec<String> = Vec::new();
+    let mut outer_select: Vec<SelectItem> = Vec::new();
+    let mut outer_group_by: Vec<String> = Vec::new();
+    let mut outer_expr_by_code: BTreeMap<String, String> = BTreeMap::new();
+
+    for (idx, dim) in query.dimensions.iter().enumerate() {
+        let base_expr = match render_mapping_expr(snapshot, &dim.object_code, join_plan, emitter) {
+            Ok(e) => e,
+            Err(diags) => return error_result(&dialect, diags),
+        };
+        let dim_expr = match dim.time_grain {
+            Some(grain) => emitter.render_time_grain(&base_expr, grain),
+            None => base_expr,
+        };
+        let d_alias = format!("d{idx}");
+        inner_select.push(SelectItem {
+            expr_sql: dim_expr.clone(),
+            alias: d_alias.clone(),
+        });
+        inner_group_by.push(dim_expr);
+
+        let outer_ref = format!("{unit_cte_alias}.{}", emitter.quote_ident(&d_alias));
+        let out_alias = dim_aliases[idx].clone();
+        outer_expr_by_code.insert(out_alias.clone(), outer_ref.clone());
+        outer_expr_by_code
+            .entry(dim.object_code.clone())
+            .or_insert_with(|| outer_ref.clone());
+        outer_select.push(SelectItem {
+            expr_sql: outer_ref.clone(),
+            alias: out_alias,
+        });
+        outer_group_by.push(outer_ref);
+    }
+
+    let unit_key_expr = match render_mapping_expr(snapshot, unit_code, join_plan, emitter) {
+        Ok(e) => e,
+        Err(diags) => return error_result(&dialect, diags),
+    };
+    inner_select.push(SelectItem {
+        expr_sql: unit_key_expr.clone(),
+        alias: "sw_unit_key".into(),
+    });
+    inner_group_by.push(unit_key_expr);
+
+    for metric_code in &query.metrics {
+        let Some(obj) = snapshot.objects.get(metric_code) else {
+            return error_result(
+                &dialect,
+                vec![SemanticDiagnostic::error(
+                    "UNKNOWN_SEMANTIC_OBJECT",
+                    format!("Unknown metric `{metric_code}`"),
+                )
+                .with_object(metric_code)],
+            );
+        };
+        if obj.spec.metric_kind == Some(MetricKind::Derived) {
+            return error_result(
+                &dialect,
+                vec![SemanticDiagnostic::error(
+                    "MIXED_WEIGHTING_UNITS_UNSUPPORTED",
+                    format!(
+                        "DERIVED metric `{metric_code}` cannot be combined in TWO_STAGE_WEIGHTED_CTE directly"
+                    ),
+                )
+                .with_object(metric_code)],
+            );
+        }
+        let inner_metric_expr = match render_metric_expr(
+            snapshot,
+            metric_code,
+            join_plan,
+            emitter,
+            &mut param_alloc,
+            &mut BTreeSet::new(),
+        ) {
+            Ok(e) => e,
+            Err(diags) => return error_result(&dialect, diags),
+        };
+        let m_col = format!("m_{metric_code}");
+        inner_select.push(SelectItem {
+            expr_sql: inner_metric_expr,
+            alias: m_col.clone(),
+        });
+        if let Some(min_pred) = match render_min_records_having(
+            snapshot,
+            metric_code,
+            join_plan,
+            emitter,
+            &mut param_alloc,
+        ) {
+            Ok(p) => p,
+            Err(diags) => return error_result(&dialect, diags),
+        } {
+            inner_having.push(min_pred);
+        }
+
+        let outer_agg = match obj.spec.weighting.as_ref() {
+            Some(w) if w.mode == WeightingMode::EqualPerEntity => {
+                w.outer_aggregation.unwrap_or(AggregationKind::Avg)
+            }
+            _ => match obj.spec.aggregation.unwrap_or(AggregationKind::Sum) {
+                AggregationKind::Sum | AggregationKind::Count => AggregationKind::Sum,
+                AggregationKind::Min => AggregationKind::Min,
+                AggregationKind::Max => AggregationKind::Max,
+                other => {
+                    return error_result(
+                        &dialect,
+                        vec![SemanticDiagnostic::error(
+                            "MIXED_WEIGHTING_UNITS_UNSUPPORTED",
+                            format!(
+                                "Co-projected metric `{metric_code}` ({other:?}) cannot safely roll up over EQUAL_PER_ENTITY unit CTE"
+                            ),
+                        )
+                        .with_object(metric_code)],
+                    );
+                }
+            },
+        };
+        let col_ref = format!("{unit_cte_alias}.{}", emitter.quote_ident(&m_col));
+        let outer_metric_expr = render_simple_agg(outer_agg, &col_ref);
+        outer_expr_by_code.insert(metric_code.clone(), outer_metric_expr.clone());
+        outer_select.push(SelectItem {
+            expr_sql: outer_metric_expr,
+            alias: metric_code.clone(),
+        });
+    }
+
+    let mut where_predicates: Vec<String> = Vec::new();
+    for flt in &query.filters {
+        match render_filter_predicate(snapshot, flt, join_plan, emitter, &mut param_alloc) {
+            Ok(pred) => where_predicates.push(pred),
+            Err(diags) => return error_result(&dialect, diags),
+        }
+    }
+
+    let mut outer_order_by: Vec<OrderByItem> = Vec::new();
+    for ord in &query.order_by {
+        let Some(expr_sql) = outer_expr_by_code.get(&ord.object_code) else {
+            return error_result(
+                &dialect,
+                vec![SemanticDiagnostic::error(
+                    "ORDER_BY_NOT_PROJECTED",
+                    format!(
+                        "In TWO_STAGE_WEIGHTED_CTE mode, orderBy object `{}` must be projected in dimensions or metrics",
+                        ord.object_code
+                    ),
+                )
+                .with_object(&ord.object_code)],
+            );
+        };
+        outer_order_by.push(OrderByItem {
+            expr_sql: expr_sql.clone(),
+            direction: ord.direction,
+        });
+    }
+
+    let mut all_cte_names: Vec<String> =
+        join_plan.ctes.iter().map(|c| c.cte_name.clone()).collect();
+    all_cte_names.push(unit_cte_name.clone());
+
+    let two_stage_plan = TwoStageWeightedQueryPlan {
+        hoisted_ctes: join_plan.ctes.clone(),
+        unit_cte_name,
+        unit_cte_alias,
+        inner_query: LogicalQueryPlan {
+            ctes: Vec::new(),
+            select_items: inner_select,
+            from_relation: join_plan.base_sql_relation.clone(),
+            from_alias: join_plan.base_alias.clone(),
+            joins: join_plan.joins.clone(),
+            where_predicates,
+            group_by: inner_group_by,
+            having_predicates: inner_having,
+            order_by: Vec::new(),
+            limit: None,
+        },
+        outer_select_items: outer_select,
+        outer_group_by,
+        outer_order_by,
+        limit: query.limit,
+    };
+
+    let rendered_sql = match emitter.emit_two_stage_weighted_query(&two_stage_plan) {
+        Ok(sql) => sql,
+        Err(err) => {
+            return error_result(
+                &dialect,
+                vec![SemanticDiagnostic::error("SQL_EMIT_ERROR", err)],
+            );
+        }
+    };
+
+    let plan_summary = PlanSummary {
+        strategy: "TWO_STAGE_WEIGHTED_CTE".into(),
+        ctes: all_cte_names,
+        tables_used: join_plan.tables_used.clone(),
+    };
+
+    finalize_compiled_sql(
+        snapshot,
+        &dialect,
+        rendered_sql,
+        plan_summary,
+        used_object_codes,
+        &two_stage_plan.hoisted_ctes,
+        param_alloc.into_params(),
+        principal,
+        options.compile_mode,
+        options.expected_policy_digest.as_deref(),
+    )
+}
+
+pub(crate) struct ParamAllocator {
+    mode: ParameterMode,
+    params: Vec<SqlParam>,
+}
+
+impl ParamAllocator {
+    pub(crate) fn new(mode: ParameterMode) -> Self {
+        Self {
+            mode,
+            params: Vec::new(),
+        }
+    }
+
+    pub(crate) fn into_params(self) -> Vec<SqlParam> {
+        self.params
+    }
+
+    pub(crate) fn render_value(
+        &mut self,
+        v: &Value,
+        value_type: Option<&str>,
+        emitter: &dyn DialectEmitter,
+    ) -> String {
+        if self.mode == ParameterMode::Positional {
+            let index = self.params.len() + 1;
+            let placeholder = emitter.render_param_placeholder(index);
+            self.params.push(SqlParam {
+                index,
+                placeholder: placeholder.clone(),
+                value: v.clone(),
+                value_type: value_type.map(str::to_string),
+            });
+            return placeholder;
+        }
+        render_sql_value_typed(v, value_type)
+    }
+}
+
+pub(crate) fn render_formula_expr<F>(
+    expr: &FormulaExpr,
+    emitter: &dyn DialectEmitter,
+    render_metric: &mut F,
+) -> Result<String, Vec<SemanticDiagnostic>>
+where
+    F: FnMut(&str) -> Result<String, Vec<SemanticDiagnostic>>,
+{
+    match expr {
+        FormulaExpr::Metric(code) => render_metric(code),
+        FormulaExpr::Number(n) => Ok(n.clone()),
+        FormulaExpr::Neg(inner) => {
+            let s = render_formula_expr(inner, emitter, render_metric)?;
+            Ok(format!("(-({s}))"))
+        }
+        FormulaExpr::Binary { op, left, right } => {
+            let l = render_formula_expr(left, emitter, render_metric)?;
+            let r = render_formula_expr(right, emitter, render_metric)?;
+            match op {
+                FormulaBinOp::Add => Ok(format!("({l} + {r})")),
+                FormulaBinOp::Sub => Ok(format!("({l} - {r})")),
+                FormulaBinOp::Mul => Ok(format!("({l} * {r})")),
+                FormulaBinOp::Div => Ok(emitter.render_safe_divide(&l, &r)),
+            }
+        }
+    }
+}
+
+fn time_grain_lower(grain: TimeGrain) -> &'static str {
+    match grain {
+        TimeGrain::Day => "day",
+        TimeGrain::Week => "week",
+        TimeGrain::Month => "month",
+        TimeGrain::Quarter => "quarter",
+        TimeGrain::Year => "year",
+    }
+}
+
+pub(crate) fn resolve_dimension_aliases(
+    dimensions: &[DimensionRequest],
+    metrics: &[String],
+) -> Result<Vec<String>, Vec<SemanticDiagnostic>> {
+    let mut code_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for d in dimensions {
+        *code_counts.entry(d.object_code.as_str()).or_insert(0) += 1;
+    }
+
+    let metric_set: BTreeSet<&str> = metrics.iter().map(String::as_str).collect();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::with_capacity(dimensions.len());
+
+    for d in dimensions {
+        let alias = if let Some(raw) = d.output_alias.as_deref() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 128
+                || trimmed
+                    .chars()
+                    .any(|c| c.is_control() || c == '"' || c == '`' || c == ';')
+            {
+                return Err(vec![SemanticDiagnostic::error(
+                    "INVALID_OUTPUT_ALIAS",
+                    format!(
+                        "Dimension `{}` has invalid outputAlias `{raw}`",
+                        d.object_code
+                    ),
+                )
+                .with_object(&d.object_code)]);
+            }
+            trimmed.to_string()
+        } else if code_counts
+            .get(d.object_code.as_str())
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            if let Some(grain) = d.time_grain {
+                format!("{}__{}", d.object_code, time_grain_lower(grain))
+            } else {
+                return Err(vec![SemanticDiagnostic::error(
+                    "DUPLICATE_OUTPUT_ALIAS",
+                    format!(
+                        "Dimension `{}` is projected multiple times without distinct timeGrain or outputAlias",
+                        d.object_code
+                    ),
+                )
+                .with_object(&d.object_code)]);
+            }
+        } else {
+            d.object_code.clone()
+        };
+
+        if !seen.insert(alias.clone()) || metric_set.contains(alias.as_str()) {
+            return Err(vec![SemanticDiagnostic::error(
+                "DUPLICATE_OUTPUT_ALIAS",
+                format!("Duplicate output projection alias `{alias}` in SemanticQuery"),
+            )
+            .with_object(&d.object_code)]);
+        }
+        out.push(alias);
+    }
+
+    Ok(out)
+}
+
+fn is_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn is_iso_timestamp(s: &str) -> bool {
+    if s.len() < 10 || !is_iso_date(&s[0..10]) {
+        return false;
+    }
+    if s.len() == 10 {
+        return true;
+    }
+    let rest = &s.as_bytes()[10..];
+    matches!(rest.first(), Some(b'T' | b't' | b' '))
+        && rest.len() >= 9
+        && rest[1..3].iter().all(u8::is_ascii_digit)
+        && rest[3] == b':'
+        && rest[4..6].iter().all(u8::is_ascii_digit)
+        && rest[6] == b':'
+        && rest[7..9].iter().all(u8::is_ascii_digit)
+}
+
+fn validate_filter_values_for_type(
+    flt: &FilterRequest,
+    raw_value_type: &str,
+    diagnostics: &mut Vec<SemanticDiagnostic>,
+) {
+    if matches!(flt.op, FilterOp::IsNull | FilterOp::IsNotNull) {
+        return;
+    }
+    let vt = raw_value_type.trim().to_ascii_uppercase();
+    for val in &flt.values {
+        if val.is_null() {
+            continue;
+        }
+        let ok = match vt.as_str() {
+            "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" => match val {
+                Value::Number(n) => n.is_i64() || n.is_u64(),
+                Value::String(s) => s.trim().parse::<i64>().is_ok(),
+                _ => false,
+            },
+            "NUMERIC" | "DECIMAL" | "DOUBLE" | "FLOAT" | "REAL" | "NUMBER" => match val {
+                Value::Number(_) => true,
+                Value::String(s) => s
+                    .trim()
+                    .parse::<f64>()
+                    .map(|f| f.is_finite())
+                    .unwrap_or(false),
+                _ => false,
+            },
+            "BOOL" | "BOOLEAN" => match val {
+                Value::Bool(_) => true,
+                Value::String(s) => {
+                    matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "false")
+                }
+                _ => false,
+            },
+            "DATE" => match val {
+                Value::String(s) => is_iso_date(s.trim()),
+                _ => false,
+            },
+            "TIMESTAMP" | "TIMESTAMPTZ" | "DATETIME" => match val {
+                Value::String(s) => is_iso_timestamp(s.trim()),
+                _ => false,
+            },
+            _ => true,
+        };
+        if !ok {
+            diagnostics.push(
+                SemanticDiagnostic::error(
+                    "INCOMPATIBLE_FILTER_VALUE_TYPE",
+                    format!(
+                        "Filter value for `{}` is incompatible with declared valueType `{vt}`",
+                        flt.object_code
+                    ),
+                )
+                .with_object(&flt.object_code)
+                .with_details(json!({
+                    "objectCode": flt.object_code,
+                    "expectedValueType": vt,
+                })),
+            );
+        }
+    }
+}
+
 pub(crate) fn render_filter_predicate(
     snapshot: &PreparedSemanticSnapshot,
     flt: &FilterRequest,
     join_plan: &JoinPlan,
     emitter: &dyn DialectEmitter,
+    param_alloc: &mut ParamAllocator,
 ) -> Result<String, Vec<SemanticDiagnostic>> {
     let lhs = render_mapping_expr(snapshot, &flt.object_code, join_plan, emitter)?;
+    let value_type = snapshot
+        .objects
+        .get(&flt.object_code)
+        .and_then(|o| o.value_type.as_deref());
     match flt.op {
         FilterOp::IsNull => Ok(format!("{lhs} IS NULL")),
         FilterOp::IsNotNull => Ok(format!("{lhs} IS NOT NULL")),
@@ -1625,7 +3141,8 @@ pub(crate) fn render_filter_predicate(
                 FilterOp::Like => "LIKE",
                 _ => unreachable!(),
             };
-            Ok(format!("{lhs} {op_sql} {}", render_sql_value(val)))
+            let rendered_val = param_alloc.render_value(val, value_type, emitter);
+            Ok(format!("{lhs} {op_sql} {rendered_val}"))
         }
         FilterOp::In | FilterOp::NotIn => {
             if flt.values.is_empty() {
@@ -1638,7 +3155,11 @@ pub(crate) fn render_filter_predicate(
                 )
                 .with_object(&flt.object_code)]);
             }
-            let list: Vec<String> = flt.values.iter().map(render_sql_value).collect();
+            let list: Vec<String> = flt
+                .values
+                .iter()
+                .map(|v| param_alloc.render_value(v, value_type, emitter))
+                .collect();
             let op_sql = if flt.op == FilterOp::In {
                 "IN"
             } else {
@@ -1649,7 +3170,8 @@ pub(crate) fn render_filter_predicate(
     }
 }
 
-fn render_sql_value(v: &Value) -> String {
+fn render_sql_value_typed(v: &Value, value_type: Option<&str>) -> String {
+    let vt = value_type.map(|s| s.trim().to_ascii_uppercase());
     match v {
         Value::Null => "NULL".into(),
         Value::Bool(b) => {
@@ -1660,7 +3182,13 @@ fn render_sql_value(v: &Value) -> String {
             }
         }
         Value::Number(n) => n.to_string(),
-        Value::String(s) => sql_string_literal(s),
+        Value::String(s) => match vt.as_deref() {
+            Some("DATE") => format!("CAST({} AS DATE)", sql_string_literal(s.trim())),
+            Some("TIMESTAMP" | "TIMESTAMPTZ" | "DATETIME") => {
+                format!("CAST({} AS TIMESTAMP)", sql_string_literal(s.trim()))
+            }
+            _ => sql_string_literal(s),
+        },
         other => sql_string_literal(&other.to_string()),
     }
 }

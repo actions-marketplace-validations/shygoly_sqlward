@@ -62,6 +62,15 @@
       ],
       "default": "STAR_JOIN",
       "description": "Optional join planning strategy. Defaults to STAR_JOIN (blocks cross-fact queries); set MULTI_FACT_CTE to enable Split-Aggregate-Stitch Chasm-Trap CTE planning."
+    },
+    "parameterMode": {
+      "type": "string",
+      "enum": [
+        "INLINE",
+        "POSITIONAL"
+      ],
+      "default": "INLINE",
+      "description": "Optional filter value binding mode. INLINE emits SQL literals (default); POSITIONAL emits dialect placeholders ($1..$n on postgres/duckdb, ? on mysql) and returns ordered params."
     }
   },
   "$defs": {
@@ -87,6 +96,18 @@
                 "QUARTER",
                 "YEAR"
               ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outputAlias": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
             },
             {
               "type": "null"

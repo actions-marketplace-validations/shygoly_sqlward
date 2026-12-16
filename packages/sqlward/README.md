@@ -1,6 +1,6 @@
 # `sqlward`
 
-Offline, zero-Python WebAssembly runtime for **SqlWard** (`v0.6.1`).
+Offline, zero-Python WebAssembly runtime for **SqlWard** (`v0.7.0`).
 
 This package is the unscoped convenience entry point that re-exports [`@szdatatalk/sqlward`](https://www.npmjs.com/package/@szdatatalk/sqlward).
 
@@ -24,6 +24,17 @@ const result = wasm.parseColumn({
   catalogSchema: { "ods.orders": ["id"] },
 });
 console.log(result.status, result.graphDigest);
+```
+
+### Browser / Web Worker / Edge (Zero-Node)
+
+```js
+import { instantiateWasm } from "sqlward/browser";
+// or auto-resolved via conditional "browser" export in bundlers (Vite, esbuild, Webpack):
+// import { instantiateWasm } from "sqlward";
+
+const wasm = await instantiateWasm(fetch("/sqlward_wasm.wasm"));
+console.log(wasm.versionInfo());
 ```
 
 ## Related packages

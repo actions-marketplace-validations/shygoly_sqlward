@@ -18,6 +18,10 @@ pub struct OntologySnapshot {
     pub schema_version: String,
     pub snapshot_id: String,
     pub dialect: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_catalog: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_schema: Option<String>,
     pub logical_tables: Vec<LogicalTable>,
     pub objects: Vec<SemanticObject>,
     pub mappings: Vec<SemanticMapping>,
@@ -47,6 +51,8 @@ pub struct LogicalTable {
     pub physical_relation: Option<String>,
     #[serde(default)]
     pub custom_view_sql: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +81,60 @@ pub enum AggregationKind {
     Max,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Additivity {
+    Additive,
+    SemiAdditive,
+    NonAdditive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WeightingMode {
+    #[default]
+    Record,
+    EqualPerEntity,
+    WeightedByColumn,
+}
+
+fn default_require_positive_weight() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WeightingSpec {
+    #[serde(default)]
+    pub mode: WeightingMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_key_object_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer_aggregation: Option<AggregationKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_records_per_unit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_column: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_object_code: Option<String>,
+    #[serde(default = "default_require_positive_weight")]
+    pub require_positive_weight: bool,
+}
+
+impl Default for WeightingSpec {
+    fn default() -> Self {
+        Self {
+            mode: WeightingMode::Record,
+            unit_key_object_code: None,
+            outer_aggregation: None,
+            min_records_per_unit: None,
+            weight_column: None,
+            weight_object_code: None,
+            require_positive_weight: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SemanticObjectSpec {
@@ -86,10 +146,18 @@ pub struct SemanticObjectSpec {
     pub numerator_object_code: Option<String>,
     #[serde(default)]
     pub denominator_object_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
     #[serde(default)]
     pub default_filters: Vec<FilterRequest>,
     #[serde(default)]
     pub allowed_dimensions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additivity: Option<Additivity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub non_additive_dimensions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weighting: Option<WeightingSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +167,8 @@ pub struct SemanticObject {
     pub object_type: ObjectType,
     #[serde(default)]
     pub max_sensitivity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_type: Option<String>,
     #[serde(default)]
     pub spec: SemanticObjectSpec,
 }
@@ -204,6 +274,10 @@ pub struct SemanticLink {
     pub link_type: Option<String>,
     pub cardinality: Cardinality,
     pub join_specs: Vec<JoinSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocation_weight_column: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_cost: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,12 +290,14 @@ pub enum TimeGrain {
     Year,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DimensionRequest {
     pub object_code: String,
     #[serde(default)]
     pub time_grain: Option<TimeGrain>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_alias: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,6 +385,34 @@ pub struct CompileOptions {
     pub expected_policy_digest: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ParameterMode {
+    #[default]
+    Inline,
+    Positional,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlParam {
+    pub index: usize,
+    pub placeholder: String,
+    pub value: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputRequiredHint {
+    pub field: String,
+    pub reason_code: String,
+    pub message: String,
+    #[serde(default)]
+    pub allowed_candidates: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SemanticQuery {
@@ -326,6 +430,8 @@ pub struct SemanticQuery {
     pub limit: Option<u64>,
     #[serde(default)]
     pub planner_mode: Option<PlannerMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameter_mode: Option<ParameterMode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -475,4 +581,8 @@ pub struct CompileSemanticResult {
     pub lineage: LineageSummary,
     pub policy_decision: PolicyDecisionSummary,
     pub diagnostics: Vec<SemanticDiagnostic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<SqlParam>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_required: Option<InputRequiredHint>,
 }

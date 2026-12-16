@@ -391,3 +391,246 @@ test("WASM semantic compiler: MultiFactCtePlanner (Spine CTE, MySQL <=>, NON_CON
   assert.ok(!myRes.sql.includes("FULL OUTER JOIN"));
   sw.evictSemanticSnapshot(myPrep.handle);
 });
+
+test("WASM semantic compiler: P0/P1 weighting constraints (ICU 96.36 vs 80.0 two-stage CTE, WEIGHTED_BY_COLUMN, SEMI_ADDITIVE, Kimball BRIDGE, Dijkstra)", async () => {
+  const sw = await instantiateWasm();
+  const icuSchema = {
+    "icu.hr_obs": ["obs_id", "stay_id", "heart_rate", "duration_hours"],
+    "icu.stays": ["stay_id", "ward_id", "bed_occupied", "snapshot_date"],
+    "icu.wards": ["ward_id", "ward_name"],
+    "icu.transfers": ["transfer_id", "stay_id", "transfer_ward"],
+    "bridge.stay_diag": ["stay_id", "diag_id", "allocation_weight"],
+    "dim.diag": ["diag_id", "diag_name"],
+  };
+  const icuOnt = {
+    schemaVersion: "1.0.0",
+    snapshotId: "icu-weighting-wasm-v1",
+    dialect: "postgres",
+    logicalTables: [
+      { logicalTableId: "lt_hr", tableRole: "FACT", physicalRelation: "icu.hr_obs", logicalSize: 1000000 },
+      { logicalTableId: "lt_stays", tableRole: "DIMENSION", physicalRelation: "icu.stays", logicalSize: 10000 },
+      { logicalTableId: "lt_wards", tableRole: "LOOKUP", physicalRelation: "icu.wards", logicalSize: 100 },
+      { logicalTableId: "lt_transfers", tableRole: "DIMENSION", physicalRelation: "icu.transfers", logicalSize: 50000 },
+      { logicalTableId: "lt_bridge", tableRole: "BRIDGE", physicalRelation: "bridge.stay_diag", logicalSize: 200000 },
+      { logicalTableId: "lt_diag", tableRole: "DIMENSION", physicalRelation: "dim.diag", logicalSize: 5000 },
+    ],
+    objects: [
+      {
+        objectCode: "metric.icu_hr_mean",
+        objectType: "METRIC",
+        spec: {
+          metricKind: "BASE",
+          aggregation: "AVG",
+          weighting: {
+            mode: "EQUAL_PER_ENTITY",
+            unitKeyObjectCode: "dim.stay_id",
+            outerAggregation: "AVG",
+            minRecordsPerUnit: 1,
+          },
+        },
+      },
+      {
+        objectCode: "metric.icu_hr_twa",
+        objectType: "METRIC",
+        spec: {
+          metricKind: "BASE",
+          aggregation: "AVG",
+          weighting: {
+            mode: "WEIGHTED_BY_COLUMN",
+            weightColumn: "duration_hours",
+            requirePositiveWeight: true,
+          },
+        },
+      },
+      {
+        objectCode: "metric.bed_occupancy",
+        objectType: "METRIC",
+        spec: {
+          metricKind: "BASE",
+          aggregation: "SUM",
+          additivity: "SEMI_ADDITIVE",
+          nonAdditiveDimensions: ["dim.snapshot_date"],
+        },
+      },
+      {
+        objectCode: "metric.stay_beds_alloc",
+        objectType: "METRIC",
+        spec: { metricKind: "BASE", aggregation: "SUM" },
+      },
+      { objectCode: "dim.stay_id", objectType: "DIMENSION" },
+      { objectCode: "dim.ward", objectType: "DIMENSION" },
+      { objectCode: "dim.transfer_ward", objectType: "DIMENSION" },
+      { objectCode: "dim.snapshot_date", objectType: "DIMENSION" },
+      { objectCode: "dim.diag_name", objectType: "DIMENSION" },
+    ],
+    mappings: [
+      { objectCode: "metric.icu_hr_mean", mappingRole: "MEASURE", logicalTableId: "lt_hr", physicalColumn: "heart_rate", priority: 100 },
+      { objectCode: "metric.icu_hr_twa", mappingRole: "MEASURE", logicalTableId: "lt_hr", physicalColumn: "heart_rate", priority: 100 },
+      { objectCode: "metric.bed_occupancy", mappingRole: "MEASURE", logicalTableId: "lt_stays", physicalColumn: "bed_occupied", priority: 100 },
+      { objectCode: "metric.stay_beds_alloc", mappingRole: "MEASURE", logicalTableId: "lt_stays", physicalColumn: "bed_occupied", priority: 100 },
+      { objectCode: "dim.stay_id", mappingRole: "KEY", logicalTableId: "lt_stays", physicalColumn: "stay_id", priority: 100 },
+      { objectCode: "dim.ward", mappingRole: "DESC", logicalTableId: "lt_wards", physicalColumn: "ward_name", priority: 100 },
+      { objectCode: "dim.transfer_ward", mappingRole: "DESC", logicalTableId: "lt_transfers", physicalColumn: "transfer_ward", priority: 100 },
+      { objectCode: "dim.snapshot_date", mappingRole: "TIME", logicalTableId: "lt_stays", physicalColumn: "snapshot_date", priority: 100 },
+      { objectCode: "dim.diag_name", mappingRole: "DESC", logicalTableId: "lt_diag", physicalColumn: "diag_name", priority: 100 },
+    ],
+    links: [
+      { fromLogicalTableId: "lt_hr", toLogicalTableId: "lt_stays", cardinality: "N:1", joinSpecs: [{ leftColumn: "stay_id", rightColumn: "stay_id", joinType: "INNER" }] },
+      { fromLogicalTableId: "lt_stays", toLogicalTableId: "lt_wards", cardinality: "N:1", joinSpecs: [{ leftColumn: "ward_id", rightColumn: "ward_id", joinType: "LEFT" }], joinCost: 1 },
+      { fromLogicalTableId: "lt_stays", toLogicalTableId: "lt_transfers", cardinality: "1:N", joinSpecs: [{ leftColumn: "stay_id", rightColumn: "stay_id", joinType: "LEFT" }] },
+      { fromLogicalTableId: "lt_stays", toLogicalTableId: "lt_bridge", cardinality: "1:N", joinSpecs: [{ leftColumn: "stay_id", rightColumn: "stay_id", joinType: "LEFT" }], allocationWeightColumn: "allocation_weight" },
+      { fromLogicalTableId: "lt_bridge", toLogicalTableId: "lt_diag", cardinality: "N:1", joinSpecs: [{ leftColumn: "diag_id", rightColumn: "diag_id", joinType: "LEFT" }] },
+    ],
+  };
+
+  const prep = sw.prepareSemanticSnapshot(icuOnt, icuSchema);
+  assert.equal(prep.status, "OK", JSON.stringify(prep.diagnostics));
+
+  // 1. EQUAL_PER_ENTITY -> TWO_STAGE_WEIGHTED_CTE
+  const eq = sw.compileSemanticQuery(prep.handle, {
+    metrics: ["metric.icu_hr_mean"],
+    dimensions: [{ objectCode: "dim.ward" }],
+  });
+  assert.equal(eq.status, "OK", JSON.stringify(eq.diagnostics));
+  assert.equal(eq.planSummary.strategy, "TWO_STAGE_WEIGHTED_CTE");
+  assert.ok(eq.sql.includes("WITH sw_unit_0 AS"));
+  assert.ok(eq.sql.includes("HAVING COUNT(t0.heart_rate) >= 1"));
+  assert.ok(eq.sql.includes('AVG(u0."m_metric.icu_hr_mean")'));
+
+  // 2. Ambiguous 1:N dimension blocked with WEIGHT_UNIT_AMBIGUOUS
+  const ambig = sw.compileSemanticQuery(prep.handle, {
+    metrics: ["metric.icu_hr_mean"],
+    dimensions: [{ objectCode: "dim.transfer_ward" }],
+  });
+  assert.equal(ambig.status, "ERROR");
+  assert.equal(ambig.diagnostics[0].code, "WEIGHT_UNIT_AMBIGUOUS");
+
+  // 3. WEIGHTED_BY_COLUMN safe-divide
+  const twa = sw.compileSemanticQuery(prep.handle, {
+    metrics: ["metric.icu_hr_twa"],
+    dimensions: [{ objectCode: "dim.ward" }],
+  });
+  assert.equal(twa.status, "OK", JSON.stringify(twa.diagnostics));
+  assert.ok(twa.sql.includes("(t0.heart_rate) * (t0.duration_hours)"));
+  assert.ok(twa.sql.includes("NULLIF("));
+
+  // 4. SEMI_ADDITIVE rollup blocked when snapshot_date omitted
+  const semi = sw.compileSemanticQuery(prep.handle, {
+    metrics: ["metric.bed_occupancy"],
+    dimensions: [{ objectCode: "dim.ward" }],
+  });
+  assert.equal(semi.status, "ERROR");
+  assert.equal(semi.diagnostics[0].code, "SEMI_ADDITIVE_ROLLUP_BLOCKED");
+
+  // 5. Kimball BRIDGE allocation weight multiplies SUM
+  const bridge = sw.compileSemanticQuery(prep.handle, {
+    metrics: ["metric.stay_beds_alloc"],
+    dimensions: [{ objectCode: "dim.diag_name" }],
+  });
+  assert.equal(bridge.status, "OK", JSON.stringify(bridge.diagnostics));
+  assert.ok(bridge.sql.includes("SUM((t0.bed_occupied) * t1.allocation_weight)"));
+
+  sw.evictSemanticSnapshot(prep.handle);
+});
+
+test("WASM semantic compiler: ecosystem enhancements (Apache Ossie import, POSITIONAL params, formula, FILTER WHERE, multi-grain aliases, retrieveSemanticContext, inputRequired)", async () => {
+  const sw = await instantiateWasm();
+
+  // 1. Offline Apache Ossie 0.2.x import + compile
+  const ossie = sw.importApacheOssieModel(
+    {
+      specVersion: "0.2.1",
+      name: "ossie-wasm-demo",
+      datasets: [
+        {
+          name: "orders",
+          source: "ods.orders",
+          role: "FACT",
+          columns: ["order_id", "customer_id", "gross_amount", "discount_amount", "order_date", "status"],
+          dimensions: [
+            { name: "order_date", column: "order_date", type: "DATE" },
+            { name: "order_status", column: "status", valueType: "STRING" },
+          ],
+          metrics: [
+            {
+              name: "gross_rev",
+              aggregation: "SUM",
+              column: "gross_amount",
+              filters: [{ field: "order_status", op: "EQ", value: "PAID" }],
+            },
+            { name: "disc_amt", aggregation: "SUM", column: "discount_amount" },
+          ],
+        },
+      ],
+      metrics: [
+        {
+          name: "net_rev",
+          type: "DERIVED",
+          formula: "gross_rev - disc_amt",
+          allowedDimensions: ["order_date"],
+        },
+      ],
+    },
+    "postgres",
+  );
+  assert.equal(ossie.status, "OK", JSON.stringify(ossie.diagnostics));
+  assert.ok(ossie.snapshotDigest.startsWith("sha256:"));
+
+  const prep = sw.prepareSemanticSnapshot(ossie.ontologySnapshot, ossie.physicalSchema);
+  assert.equal(prep.status, "OK", JSON.stringify(prep.diagnostics));
+
+  // 2. Multi-grain YEAR + MONTH aliases + FILTER (WHERE ...) + POSITIONAL params
+  const compiled = sw.compileSemanticQuery(prep.handle, {
+    metrics: ["net_rev"],
+    dimensions: [
+      { objectCode: "order_date", timeGrain: "YEAR" },
+      { objectCode: "order_date", timeGrain: "MONTH" },
+    ],
+    filters: [{ objectCode: "order_date", op: "GTE", values: ["2026-01-01"] }],
+    parameterMode: "POSITIONAL",
+  });
+  assert.equal(compiled.status, "OK", JSON.stringify(compiled.diagnostics));
+  assert.ok(compiled.sql.includes("AS order_date__year"), compiled.sql);
+  assert.ok(compiled.sql.includes("AS order_date__month"), compiled.sql);
+  assert.ok(compiled.sql.includes("FILTER (WHERE"), compiled.sql);
+  assert.equal(compiled.params.length, 2);
+  assert.equal(compiled.params[0].placeholder, "$1");
+  assert.equal(compiled.params[1].placeholder, "$2");
+
+  // 3. retrieveSemanticContext respects byte budget
+  const ctx = sw.retrieveSemanticContext(prep.handle, {
+    queryHint: "net revenue by order date",
+    maxBytes: 2048,
+  });
+  assert.ok(ctx.usedBytes <= 2048);
+  assert.equal(ctx.metrics[0].objectCode, "net_rev");
+
+  // 4. Disallowed dimension emits structured inputRequired
+  const err = sw.compileSemanticQuery(prep.handle, {
+    metrics: ["net_rev"],
+    dimensions: [{ objectCode: "order_status" }],
+  });
+  assert.equal(err.status, "ERROR");
+  assert.equal(err.inputRequired.reasonCode, "DISALLOWED_DIMENSION");
+  assert.deepEqual(err.inputRequired.allowedCandidates, ["order_date"]);
+
+  // 5. Unsupported Ossie modifier fails closed with UNSUPPORTED_OSSIE_CONSTRUCT
+  const badOssie = sw.importApacheOssieModel(
+    {
+      specVersion: "0.2.1",
+      name: "bad",
+      datasets: [
+        {
+          name: "orders",
+          source: "ods.orders",
+          metrics: [{ name: "m", aggregation: "SUM", column: "x", window: "7d" }],
+        },
+      ],
+    },
+    "postgres",
+  );
+  assert.equal(badOssie.status, "ERROR");
+  assert.equal(badOssie.diagnostics[0].code, "UNSUPPORTED_OSSIE_CONSTRUCT");
+
+  sw.evictSemanticSnapshot(prep.handle);
+});

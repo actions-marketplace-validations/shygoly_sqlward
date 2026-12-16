@@ -9,6 +9,8 @@
     "schemaVersion": { "const": "1.0.0" },
     "ontologyId": { "type": "string", "minLength": 1 },
     "version": { "type": "string", "minLength": 1 },
+    "defaultCatalog": { "type": ["string", "null"] },
+    "defaultSchema": { "type": ["string", "null"] },
     "entities": {
       "type": "array",
       "items": {
@@ -45,6 +47,7 @@
           "ownerId": { "type": ["string", "null"] },
           "objectType": { "type": "string", "enum": ["METRIC", "DIMENSION", "ATTRIBUTE"] },
           "semanticType": { "type": ["string", "null"] },
+          "valueType": { "type": ["string", "null"] },
           "unit": { "type": ["string", "null"] },
           "maxSensitivity": { "type": ["string", "null"] },
           "analyticsSpec": { "type": ["object", "null"] }

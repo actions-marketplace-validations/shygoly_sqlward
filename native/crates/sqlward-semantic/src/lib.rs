@@ -6,6 +6,7 @@
 //! guardrails in the same offline process.
 
 pub mod compiler;
+pub mod context;
 pub mod emitter;
 pub mod expr;
 pub mod multi_fact;
@@ -17,14 +18,23 @@ pub use compiler::{
     prepare_semantic_snapshot, PrepareSemanticError, PrepareSemanticSummary,
     PreparedSemanticSnapshot,
 };
+pub use context::{
+    retrieve_semantic_context, SemanticContextAttribute, SemanticContextDimension,
+    SemanticContextMetric, SemanticContextRequest, SemanticContextSlice,
+    DEFAULT_SEMANTIC_CONTEXT_MAX_BYTES,
+};
 pub use emitter::{
     default_emitter, DialectEmitter, DuckDbEmitter, FactCtePlan, LogicalQueryPlan,
     MultiFactQueryPlan, MySqlEmitter, OrderByItem, PostgresEmitter, SelectItem,
+    TwoStageWeightedQueryPlan,
 };
 pub use multi_fact::MultiFactCtePlanner;
 pub use planner::{CteDefinition, JoinPlan, JoinPlanner, JoinStep, StarJoinPlanner};
 pub use sqlward_semantic_core as core;
-pub use sqlward_semantic_core::{canonical, catalog, ontology, relational_ir};
+pub use sqlward_semantic_core::{
+    canonical, catalog, formula, import_apache_ossie, interop, ontology, parse_metric_formula,
+    relational_ir, OssieImportResult, OssieImportStatus,
+};
 pub use types::*;
 
 #[cfg(test)]
@@ -86,36 +96,43 @@ mod tests {
             schema_version: "1.0.0".into(),
             snapshot_id: "retail-analytics-v12".into(),
             dialect: dialect.into(),
+            default_catalog: None,
+            default_schema: None,
             logical_tables: vec![
                 LogicalTable {
                     logical_table_id: "lt_orders".into(),
                     table_role: TableRole::Fact,
                     physical_relation: Some("ods.orders".into()),
                     custom_view_sql: None,
+                    logical_size: None,
                 },
                 LogicalTable {
                     logical_table_id: "lt_customers".into(),
                     table_role: TableRole::Lookup,
                     physical_relation: Some("dim.customers".into()),
                     custom_view_sql: None,
+                    logical_size: None,
                 },
                 LogicalTable {
                     logical_table_id: "lt_countries".into(),
                     table_role: TableRole::Dimension,
                     physical_relation: Some("dim.countries".into()),
                     custom_view_sql: None,
+                    logical_size: None,
                 },
                 LogicalTable {
                     logical_table_id: "lt_order_items".into(),
                     table_role: TableRole::Dimension,
                     physical_relation: Some("ods.order_items".into()),
                     custom_view_sql: None,
+                    logical_size: None,
                 },
                 LogicalTable {
                     logical_table_id: "lt_refunds".into(),
                     table_role: TableRole::Fact,
                     physical_relation: Some("ods.refunds".into()),
                     custom_view_sql: None,
+                    logical_size: None,
                 },
             ],
             objects: vec![
@@ -123,6 +140,7 @@ mod tests {
                     object_code: "net_revenue".into(),
                     object_type: ObjectType::Metric,
                     max_sensitivity: Some("L2".into()),
+                    value_type: None,
                     spec: SemanticObjectSpec {
                         metric_kind: Some(MetricKind::Base),
                         aggregation: Some(AggregationKind::Sum),
@@ -140,6 +158,7 @@ mod tests {
                     object_code: "order_count".into(),
                     object_type: ObjectType::Metric,
                     max_sensitivity: Some("L1".into()),
+                    value_type: None,
                     spec: SemanticObjectSpec {
                         metric_kind: Some(MetricKind::Base),
                         aggregation: Some(AggregationKind::Count),
@@ -151,6 +170,7 @@ mod tests {
                     object_code: "avg_order_value".into(),
                     object_type: ObjectType::Metric,
                     max_sensitivity: Some("L2".into()),
+                    value_type: None,
                     spec: SemanticObjectSpec {
                         metric_kind: Some(MetricKind::Derived),
                         numerator_object_code: Some("net_revenue".into()),
@@ -163,6 +183,7 @@ mod tests {
                     object_code: "refund_total".into(),
                     object_type: ObjectType::Metric,
                     max_sensitivity: Some("L2".into()),
+                    value_type: None,
                     spec: SemanticObjectSpec {
                         metric_kind: Some(MetricKind::Base),
                         aggregation: Some(AggregationKind::Sum),
@@ -173,30 +194,35 @@ mod tests {
                     object_code: "region".into(),
                     object_type: ObjectType::Attribute,
                     max_sensitivity: Some("L1".into()),
+                    value_type: None,
                     spec: Default::default(),
                 },
                 SemanticObject {
                     object_code: "order_date".into(),
                     object_type: ObjectType::Dimension,
                     max_sensitivity: Some("L1".into()),
+                    value_type: None,
                     spec: Default::default(),
                 },
                 SemanticObject {
                     object_code: "channel".into(),
                     object_type: ObjectType::Attribute,
                     max_sensitivity: Some("L1".into()),
+                    value_type: None,
                     spec: Default::default(),
                 },
                 SemanticObject {
                     object_code: "country_name".into(),
                     object_type: ObjectType::Dimension,
                     max_sensitivity: Some("L1".into()),
+                    value_type: None,
                     spec: Default::default(),
                 },
                 SemanticObject {
                     object_code: "sku".into(),
                     object_type: ObjectType::Attribute,
                     max_sensitivity: Some("L1".into()),
+                    value_type: None,
                     spec: Default::default(),
                 },
             ],
@@ -295,6 +321,8 @@ mod tests {
                             join_type: JoinType::Left,
                         },
                     ],
+                    allocation_weight_column: None,
+                    join_cost: None,
                 },
                 SemanticLink {
                     from_logical_table_id: "lt_customers".into(),
@@ -306,6 +334,8 @@ mod tests {
                         right_column: "country_id".into(),
                         join_type: JoinType::Left,
                     }],
+                    allocation_weight_column: None,
+                    join_cost: None,
                 },
                 SemanticLink {
                     from_logical_table_id: "lt_orders".into(),
@@ -317,6 +347,8 @@ mod tests {
                         right_column: "order_id".into(),
                         join_type: JoinType::Left,
                     }],
+                    allocation_weight_column: None,
+                    join_cost: None,
                 },
             ],
             allowed_functions: Vec::new(),
@@ -359,10 +391,12 @@ mod tests {
                 DimensionRequest {
                     object_code: "region".into(),
                     time_grain: None,
+                    output_alias: None,
                 },
                 DimensionRequest {
                     object_code: "order_date".into(),
                     time_grain: Some(TimeGrain::Month),
+                    output_alias: None,
                 },
             ],
             filters: vec![
@@ -383,6 +417,7 @@ mod tests {
             }],
             limit: Some(100),
             planner_mode: None,
+            parameter_mode: None,
         };
 
         let res = compile_semantic_query(&prepared, &query, None);
@@ -433,11 +468,13 @@ mod tests {
             dimensions: vec![DimensionRequest {
                 object_code: "country_name".into(),
                 time_grain: None,
+                output_alias: None,
             }],
             filters: vec![],
             order_by: vec![],
             limit: None,
             planner_mode: None,
+            parameter_mode: None,
         };
         let res = compile_semantic_query(&prepared, &query, None);
         assert_eq!(
@@ -465,11 +502,13 @@ mod tests {
             dimensions: vec![DimensionRequest {
                 object_code: "sku".into(),
                 time_grain: None,
+                output_alias: None,
             }],
             filters: vec![],
             order_by: vec![],
             limit: None,
             planner_mode: None,
+            parameter_mode: None,
         };
         let res = compile_semantic_query(&prepared, &query, None);
         assert_eq!(res.status, CompileStatus::Error);
@@ -494,6 +533,7 @@ mod tests {
             order_by: vec![],
             limit: None,
             planner_mode: None,
+            parameter_mode: None,
         };
         let res = compile_semantic_query(&prepared, &query, None);
         assert_eq!(res.status, CompileStatus::Error);
@@ -508,11 +548,13 @@ mod tests {
             dimensions: vec![DimensionRequest {
                 object_code: "order_date".into(),
                 time_grain: Some(TimeGrain::Month),
+                output_alias: None,
             }],
             filters: vec![],
             order_by: vec![],
             limit: None,
             planner_mode: None,
+            parameter_mode: None,
         };
 
         // Postgres
@@ -595,6 +637,7 @@ mod tests {
             order_by: vec![],
             limit: None,
             planner_mode: None,
+            parameter_mode: None,
         };
         let res = compile_semantic_query(&prepared, &query, Some(&principal));
         assert_eq!(res.status, CompileStatus::Denied);
@@ -647,6 +690,7 @@ mod tests {
             order_by: vec![],
             limit: None,
             planner_mode: None,
+            parameter_mode: None,
         };
         let res = compile_semantic_query(&prepared, &query, Some(&principal));
         assert_eq!(res.status, CompileStatus::Denied);
@@ -673,11 +717,13 @@ mod tests {
             dimensions: vec![DimensionRequest {
                 object_code: "channel".into(),
                 time_grain: None,
+                output_alias: None,
             }],
             filters: vec![],
             order_by: vec![],
             limit: None,
             planner_mode: None,
+            parameter_mode: None,
         };
         let res = compile_semantic_query(&prepared, &query, None);
         assert_eq!(res.status, CompileStatus::Error);
@@ -718,6 +764,7 @@ mod tests {
             order_by: vec![],
             limit: None,
             planner_mode: None,
+            parameter_mode: None,
         };
         let res =
             compile_semantic_query_with(&prepared, &query, None, &StarJoinPlanner, &CustomDialect);
@@ -738,12 +785,15 @@ mod tests {
                 right_column: "order_id".into(),
                 join_type: JoinType::Left,
             }],
+            allocation_weight_column: None,
+            join_cost: None,
         });
         // Add cross-fact DERIVED ratio metric: refund_rate = refund_total / net_revenue
         ont.objects.push(SemanticObject {
             object_code: "refund_rate".into(),
             object_type: ObjectType::Metric,
             max_sensitivity: Some("L2".into()),
+            value_type: None,
             spec: SemanticObjectSpec {
                 metric_kind: Some(MetricKind::Derived),
                 numerator_object_code: Some("refund_total".into()),
@@ -773,6 +823,7 @@ mod tests {
             dimensions: vec![DimensionRequest {
                 object_code: "region".into(),
                 time_grain: None,
+                output_alias: None,
             }],
             filters: vec![],
             order_by: vec![OrderByRequest {
@@ -781,6 +832,7 @@ mod tests {
             }],
             limit: Some(10),
             planner_mode: Some(PlannerMode::MultiFactCte),
+            parameter_mode: None,
         };
         let res = compile_semantic_query(&prepared, &query, None);
         assert_eq!(res.status, CompileStatus::Ok, "diags={:?}", res.diagnostics);
@@ -806,11 +858,13 @@ mod tests {
             dimensions: vec![DimensionRequest {
                 object_code: "region".into(),
                 time_grain: None,
+                output_alias: None,
             }],
             filters: vec![],
             order_by: vec![],
             limit: None,
             planner_mode: Some(PlannerMode::MultiFactCte),
+            parameter_mode: None,
         };
         let res = compile_semantic_query(&prepared, &query, None);
         assert_eq!(res.status, CompileStatus::Ok, "diags={:?}", res.diagnostics);
@@ -837,6 +891,7 @@ mod tests {
             order_by: vec![],
             limit: None,
             planner_mode: Some(PlannerMode::MultiFactCte),
+            parameter_mode: None,
         };
         let scalar_res = compile_semantic_query(&prepared, &scalar_q, None);
         assert_eq!(
@@ -855,11 +910,13 @@ mod tests {
             dimensions: vec![DimensionRequest {
                 object_code: "sku".into(),
                 time_grain: None,
+                output_alias: None,
             }],
             filters: vec![],
             order_by: vec![],
             limit: None,
             planner_mode: Some(PlannerMode::MultiFactCte),
+            parameter_mode: None,
         };
         let bad_res = compile_semantic_query(&prepared, &bad_q, None);
         assert_eq!(bad_res.status, CompileStatus::Error);

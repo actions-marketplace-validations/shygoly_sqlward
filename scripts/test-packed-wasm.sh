@@ -12,6 +12,7 @@ test -s "$package/wasm/sqlward_wasm.wasm"
 cp "$root"/packages/wasm/test/*.test.js "$package/test/"
 ln -s "$root/examples" "$stage/examples"
 ln -s "$root/native" "$stage/native"
+if [[ -d "$root/packages/sqlward" ]]; then ln -s "$root/packages/sqlward" "$stage/packages/sqlward"; fi
 if [[ -d "$root/benchmarks" ]]; then ln -s "$root/benchmarks" "$stage/benchmarks"; fi
 if [[ -n "${2:-}" ]]; then
   version=$(node -p 'require(process.argv[1]).version' "$package/package.json")

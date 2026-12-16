@@ -1,6 +1,6 @@
 {
   "name": "sqlward",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -17,13 +17,23 @@
   "types": "./index.d.ts",
   "exports": {
     ".": {
+      "browser": {
+        "types": "./browser.d.ts",
+        "import": "./browser.js"
+      },
       "types": "./index.d.ts",
       "import": "./index.js"
+    },
+    "./browser": {
+      "types": "./browser.d.ts",
+      "import": "./browser.js"
     }
   },
   "files": [
     "index.js",
     "index.d.ts",
+    "browser.js",
+    "browser.d.ts",
     "README.md",
     "LICENSE",
     "NOTICE"
@@ -44,7 +54,7 @@
     "access": "public"
   },
   "dependencies": {
-    "@szdatatalk/sqlward": "0.6.1"
+    "@szdatatalk/sqlward": "0.7.0"
   },
   "engines": {
     "node": ">=20"

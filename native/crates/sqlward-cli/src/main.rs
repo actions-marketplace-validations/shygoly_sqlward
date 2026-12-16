@@ -968,6 +968,28 @@ fn write_json(stream: &mut TcpStream, status: u16, body: &str) -> Result<(), Str
     Ok(())
 }
 
+const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2026-07-28"];
+
+fn is_supported_mcp_version(ver: &str) -> bool {
+    SUPPORTED_MCP_PROTOCOL_VERSIONS.contains(&ver)
+}
+
+fn unsupported_mcp_version_error(id: Value, provided: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32602,
+            "message": format!("Unsupported MCP protocolVersion `{provided}`"),
+            "data": {
+                "code": "UNSUPPORTED_MCP_PROTOCOL_VERSION",
+                "provided": provided,
+                "supportedVersions": SUPPORTED_MCP_PROTOCOL_VERSIONS,
+            }
+        }
+    })
+}
+
 fn cmd_mcp_stdio() -> ExitCode {
     // Bounded MCP JSON-RPC over stdio. Advisory/read-only tools only; never executes SQL.
     let max_frame = WorkerLimits::default().max_http_body_bytes;
@@ -997,15 +1019,41 @@ fn cmd_mcp_stdio() -> ExitCode {
         };
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        let resp = match method {
-            "initialize" => json!({
-                "jsonrpc":"2.0","id":id,
-                "result":{
-                    "protocolVersion":"2024-11-05",
-                    "capabilities":{"tools":{}},
-                    "serverInfo":{"name":"sqlward-mcp","version":ADAPTER_VERSION,"promoted":true,"pythonRequired":false}
+        // Enforce strict fail-closed protocolVersion validation on stateless _meta requests
+        if method != "initialize" && method != "notifications/initialized" {
+            let req_ver = req
+                .pointer("/params/_meta/protocolVersion")
+                .or_else(|| req.pointer("/params/protocolVersion"))
+                .or_else(|| req.get("protocolVersion"))
+                .and_then(|v| v.as_str());
+            if let Some(ver) = req_ver {
+                if !is_supported_mcp_version(ver) {
+                    let err_resp = unsupported_mcp_version_error(id, ver);
+                    let _ = writeln!(stdout, "{}", err_resp);
+                    let _ = stdout.flush();
+                    continue;
                 }
-            }),
+            }
+        }
+        let resp = match method {
+            "initialize" => {
+                let requested = req
+                    .pointer("/params/protocolVersion")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("2024-11-05");
+                if !is_supported_mcp_version(requested) {
+                    unsupported_mcp_version_error(id, requested)
+                } else {
+                    json!({
+                        "jsonrpc":"2.0","id":id,
+                        "result":{
+                            "protocolVersion": requested,
+                            "capabilities":{"tools":{}},
+                            "serverInfo":{"name":"sqlward-mcp","version":ADAPTER_VERSION,"promoted":true,"pythonRequired":false}
+                        }
+                    })
+                }
+            }
             "notifications/initialized" => continue,
             "tools/list" => json!({
                 "jsonrpc":"2.0","id":id,
@@ -1065,6 +1113,14 @@ fn mcp_tool_schemas() -> Vec<Value> {
         (
             "verify_guardrail_receipt",
             "Verify evidence digest against provided graph digest",
+        ),
+        (
+            "sqlward_semantic_context",
+            "Retrieve a deterministic, byte-budgeted semantic ontology slice for structured query generation",
+        ),
+        (
+            "sqlward_compile_semantic_query",
+            "Compile a SemanticQuery offline with transitive column lineage, policy gate, and inputRequired hints",
         ),
     ];
     tools
@@ -1265,6 +1321,103 @@ fn mcp_call(name: &str, args: &Value) -> Result<String, String> {
                 );
             }
             Ok(json!({"match": a == b, "promoted": true}).to_string())
+        }
+        "sqlward_semantic_context" => {
+            let ont: sqlward_semantic::OntologySnapshot = serde_json::from_value(
+                args.get("ontologySnapshot")
+                    .cloned()
+                    .ok_or("ontologySnapshot required")?,
+            )
+            .map_err(|e| format!("invalid ontologySnapshot: {e}"))?;
+            let schema: sqlward_semantic::PhysicalSchema = args
+                .get("physicalSchema")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("invalid physicalSchema: {e}"))?
+                .unwrap_or_default();
+            let snap = sqlward_semantic::prepare_semantic_snapshot(ont, schema, None)
+                .map_err(|e| e.to_string())?;
+            let req = sqlward_semantic::SemanticContextRequest {
+                query_hint: args
+                    .get("queryHint")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                focus_objects: args
+                    .get("focusObjects")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                max_bytes: args
+                    .get("maxBytes")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize),
+                include_expressions: args
+                    .get("includeExpressions")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            };
+            let slice = sqlward_semantic::retrieve_semantic_context(&snap, &req);
+            serde_json::to_string(&slice).map_err(|e| e.to_string())
+        }
+        "sqlward_compile_semantic_query" => {
+            let ont: sqlward_semantic::OntologySnapshot = serde_json::from_value(
+                args.get("ontologySnapshot")
+                    .cloned()
+                    .ok_or("ontologySnapshot required")?,
+            )
+            .map_err(|e| format!("invalid ontologySnapshot: {e}"))?;
+            let schema: sqlward_semantic::PhysicalSchema = args
+                .get("physicalSchema")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("invalid physicalSchema: {e}"))?
+                .unwrap_or_default();
+            let policy: Option<sqlward_policy::m6_policy::PolicySnapshot> = args
+                .get("policySnapshot")
+                .cloned()
+                .filter(|v| !v.is_null())
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("invalid policySnapshot: {e}"))?;
+            let query: sqlward_semantic::SemanticQuery =
+                serde_json::from_value(args.get("query").cloned().ok_or("query required")?)
+                    .map_err(|e| format!("invalid query: {e}"))?;
+            let principal: Option<sqlward_policy::m6_policy::TrustedPrincipal> = args
+                .get("principal")
+                .cloned()
+                .filter(|v| !v.is_null())
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("invalid principal: {e}"))?;
+            let options = sqlward_semantic::CompileOptions {
+                compile_mode: args
+                    .get("compileMode")
+                    .cloned()
+                    .filter(|v| !v.is_null())
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| format!("invalid compileMode: {e}"))?
+                    .unwrap_or_default(),
+                expected_policy_digest: args
+                    .get("expectedPolicyDigest")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+            };
+            let snap = sqlward_semantic::prepare_semantic_snapshot(ont, schema, policy)
+                .map_err(|e| e.to_string())?;
+            let res = sqlward_semantic::compile_semantic_query_with_options(
+                &snap,
+                &query,
+                principal.as_ref(),
+                &options,
+            );
+            serde_json::to_string(&res).map_err(|e| e.to_string())
         }
         _ => Err(format!("unknown tool: {name}")),
     }

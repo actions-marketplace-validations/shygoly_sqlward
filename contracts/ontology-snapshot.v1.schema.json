@@ -27,6 +27,18 @@
       "type": "string",
       "enum": ["postgres", "duckdb", "mysql"]
     },
+    "defaultCatalog": {
+      "anyOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "null" }
+      ]
+    },
+    "defaultSchema": {
+      "anyOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "null" }
+      ]
+    },
     "logicalTables": {
       "type": "array",
       "minItems": 1,
@@ -78,6 +90,12 @@
             { "type": "string", "minLength": 1 },
             { "type": "null" }
           ]
+        },
+        "logicalSize": {
+          "anyOf": [
+            { "type": "integer", "minimum": 0 },
+            { "type": "null" }
+          ]
         }
       }
     },
@@ -92,6 +110,12 @@
           "enum": ["METRIC", "DIMENSION", "ATTRIBUTE"]
         },
         "maxSensitivity": {
+          "anyOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" }
+          ]
+        },
+        "valueType": {
           "anyOf": [
             { "type": "string", "minLength": 1 },
             { "type": "null" }
@@ -128,6 +152,12 @@
             { "type": "null" }
           ]
         },
+        "formula": {
+          "anyOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" }
+          ]
+        },
         "defaultFilters": {
           "type": "array",
           "items": { "$ref": "#/$defs/SemanticFilter" }
@@ -135,6 +165,67 @@
         "allowedDimensions": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
+        },
+        "additivity": {
+          "anyOf": [
+            { "type": "string", "enum": ["ADDITIVE", "SEMI_ADDITIVE", "NON_ADDITIVE"] },
+            { "type": "null" }
+          ]
+        },
+        "nonAdditiveDimensions": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "weighting": {
+          "anyOf": [
+            { "$ref": "#/$defs/WeightingSpec" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "WeightingSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["RECORD", "EQUAL_PER_ENTITY", "WEIGHTED_BY_COLUMN"],
+          "default": "RECORD"
+        },
+        "unitKeyObjectCode": {
+          "anyOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" }
+          ]
+        },
+        "outerAggregation": {
+          "anyOf": [
+            { "type": "string", "enum": ["SUM", "COUNT", "COUNT_DISTINCT", "AVG", "MIN", "MAX"] },
+            { "type": "null" }
+          ]
+        },
+        "minRecordsPerUnit": {
+          "anyOf": [
+            { "type": "integer", "minimum": 0 },
+            { "type": "null" }
+          ]
+        },
+        "weightColumn": {
+          "anyOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" }
+          ]
+        },
+        "weightObjectCode": {
+          "anyOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" }
+          ]
+        },
+        "requirePositiveWeight": {
+          "type": "boolean",
+          "default": true
         }
       }
     },
@@ -215,6 +306,18 @@
           "type": "array",
           "minItems": 1,
           "items": { "$ref": "#/$defs/JoinSpec" }
+        },
+        "allocationWeightColumn": {
+          "anyOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" }
+          ]
+        },
+        "joinCost": {
+          "anyOf": [
+            { "type": "integer", "minimum": 0 },
+            { "type": "null" }
+          ]
         }
       }
     },

@@ -1,6 +1,6 @@
 {
   "name": "@szdatatalk/sqlward",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -17,11 +17,23 @@
   "types": "index.d.ts",
   "exports": {
     ".": {
+      "browser": {
+        "types": "./browser.d.ts",
+        "import": "./browser.js"
+      },
       "types": "./index.d.ts",
       "import": "./index.js"
-    }
+    },
+    "./browser": {
+      "types": "./browser.d.ts",
+      "import": "./browser.js"
+    },
+    "./wasm/sqlward_wasm.wasm": "./wasm/sqlward_wasm.wasm"
   },
   "files": [
+    "core.js",
+    "browser.js",
+    "browser.d.ts",
     "index.js",
     "query-review.js",
     "index.d.ts",

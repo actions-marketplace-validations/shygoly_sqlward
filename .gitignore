@@ -12,3 +12,7 @@ dist/
 .idea/
 .vscode/
 *.swp
+
+# Opt-in benchmark caches
+benchmarks/.cache/
+benchmarks/cache/

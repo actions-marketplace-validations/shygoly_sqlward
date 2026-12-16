@@ -19,7 +19,7 @@
  */
 
 export const PROMOTED: true;
-export const CONTRACT_VERSION: "0.6.1";
+export const CONTRACT_VERSION: "0.7.0";
 export const MAX_WASM_INPUT_BYTES: 1048576;
 export const MAX_WASM_DBT_INPUT_BYTES: 8388608;
 
@@ -304,11 +304,25 @@ export type SemanticFilterOp =
 
 export type PhysicalSchema = Record<string, string[]>;
 
+export type SemanticAdditivity = "ADDITIVE" | "SEMI_ADDITIVE" | "NON_ADDITIVE";
+export type SemanticWeightingMode = "RECORD" | "EQUAL_PER_ENTITY" | "WEIGHTED_BY_COLUMN";
+
+export interface SemanticWeightingSpec {
+  mode: SemanticWeightingMode;
+  unitKeyObjectCode?: string | null;
+  outerAggregation?: SemanticAggregationKind | null;
+  minRecordsPerUnit?: number | null;
+  weightColumn?: string | null;
+  weightObjectCode?: string | null;
+  requirePositiveWeight?: boolean;
+}
+
 export interface LogicalTable {
   logicalTableId: string;
   tableRole: SemanticTableRole;
   physicalRelation?: string | null;
   customViewSql?: string | null;
+  logicalSize?: number | null;
 }
 
 export interface SemanticFilter {
@@ -322,8 +336,12 @@ export interface SemanticObjectSpec {
   aggregation?: SemanticAggregationKind | null;
   numeratorObjectCode?: string | null;
   denominatorObjectCode?: string | null;
+  formula?: string | null;
   defaultFilters?: SemanticFilter[];
   allowedDimensions?: string[];
+  additivity?: SemanticAdditivity | null;
+  nonAdditiveDimensions?: string[];
+  weighting?: SemanticWeightingSpec | null;
   [key: string]: unknown;
 }
 
@@ -331,6 +349,7 @@ export interface SemanticObject {
   objectCode: string;
   objectType: SemanticObjectType;
   maxSensitivity?: string | null;
+  valueType?: string | null;
   spec?: SemanticObjectSpec;
 }
 
@@ -356,12 +375,16 @@ export interface SemanticLink {
   linkType?: string;
   cardinality: SemanticCardinality;
   joinSpecs: SemanticJoinSpec[];
+  allocationWeightColumn?: string | null;
+  joinCost?: number | null;
 }
 
 export interface OntologySnapshot {
   schemaVersion: "1.0.0";
   snapshotId: string;
   dialect: "postgres" | "duckdb" | "mysql" | string;
+  defaultCatalog?: string | null;
+  defaultSchema?: string | null;
   logicalTables: LogicalTable[];
   objects: SemanticObject[];
   mappings: SemanticMapping[];
@@ -373,6 +396,73 @@ export interface OntologySnapshot {
 export interface SemanticDimensionRequest {
   objectCode: string;
   timeGrain?: SemanticTimeGrain | null;
+  outputAlias?: string | null;
+}
+
+export type SemanticParameterMode = "INLINE" | "POSITIONAL";
+
+export interface SqlParam {
+  index: number;
+  placeholder: string;
+  value: unknown;
+  valueType?: string | null;
+}
+
+export interface InputRequiredHint {
+  field: string;
+  reasonCode: string;
+  message: string;
+  allowedCandidates: string[];
+}
+
+export interface SemanticContextRequest {
+  handle?: string;
+  ontologySnapshot?: OntologySnapshot;
+  physicalSchema?: PhysicalSchema;
+  queryHint?: string | null;
+  focusObjects?: string[];
+  maxBytes?: number | null;
+  includeExpressions?: boolean;
+}
+
+export interface SemanticContextSlice {
+  snapshotId: string;
+  dialect: string;
+  maxBytes: number;
+  usedBytes: number;
+  truncated: boolean;
+  metrics: Array<{
+    objectCode: string;
+    metricKind?: "BASE" | "DERIVED" | null;
+    aggregation?: SemanticAggregationKind | null;
+    formula?: string | null;
+    valueType?: string | null;
+    sensitivityTier?: string | null;
+    compatibleDimensions?: string[];
+    expressionSql?: string | null;
+  }>;
+  compatibleDimensions: Array<{
+    objectCode: string;
+    valueType?: string | null;
+    timeGrains?: string[];
+    sensitivityTier?: string | null;
+  }>;
+  filterableAttributes: Array<{
+    objectCode: string;
+    valueType?: string | null;
+    sensitivityTier?: string | null;
+  }>;
+}
+
+export interface OssieImportResult {
+  status: "OK" | "ERROR";
+  profileVersion: string;
+  ontologyDefinition?: Record<string, unknown> | null;
+  mappingSet?: Record<string, unknown> | null;
+  ontologySnapshot?: OntologySnapshot | null;
+  physicalSchema: PhysicalSchema;
+  snapshotDigest?: string | null;
+  diagnostics: SemanticDiagnostic[];
 }
 
 export interface SemanticOrderByRequest {
@@ -388,6 +478,7 @@ export interface SemanticQuery {
   orderBy?: SemanticOrderByRequest[];
   limit?: number | null;
   plannerMode?: SemanticPlannerMode | null;
+  parameterMode?: SemanticParameterMode | null;
 }
 
 export interface SemanticDiagnostic {
@@ -427,6 +518,8 @@ export interface PrepareSemanticSnapshotResult {
   linkCount?: number;
   objectLineage?: Record<string, string[]>;
   diagnostics: SemanticDiagnostic[];
+  params?: SqlParam[];
+  inputRequired?: InputRequiredHint | null;
 }
 
 export interface CompileSemanticQueryRequest {
@@ -459,6 +552,8 @@ export interface CompileSemanticResult {
     principalId?: string | null;
   };
   diagnostics: SemanticDiagnostic[];
+  params?: SqlParam[];
+  inputRequired?: InputRequiredHint | null;
 }
 
 export interface SqlWardWasmInstance {
@@ -644,6 +739,18 @@ export interface SqlWardWasmInstance {
   /** Validate and deterministically lower a typed `RelationalPlanIr` DAG into dialect SQL with IR column-level lineage. */
   lowerRelationalPlan(request: Record<string, unknown> | string): Record<string, unknown>;
 
+  /** Offline Apache Ossie (0.2.x profile) importer producing decoupled ontology/mapping and v1 snapshot. */
+  importApacheOssieModel(
+    modelOrRequest: Record<string, unknown> | string,
+    dialect?: string,
+  ): OssieImportResult;
+
+  /** Deterministic, byte-budgeted semantic context slicing for LLM structured output & MCP tools. */
+  retrieveSemanticContext(
+    requestOrHandle: string | SemanticContextRequest,
+    options?: Omit<SemanticContextRequest, "handle">,
+  ): SemanticContextSlice;
+
   /** Retrieve ranked, sensitivity-redacted semantic schema context for Text-to-SQL prompts. */
   reviewQuery(request: QueryReviewRequest): QueryReviewResult;
   extractQueryCandidate(request: QueryCandidateRequest): QueryCandidate;
@@ -683,6 +790,8 @@ export type WasmWorkerOperation =
   | "verifyInterop";
 
 export function defaultWasmPath(): string;
+export function sha256Hex(input: string | Uint8Array | ArrayBuffer): string;
+export function canonicalSha256Hex(value: unknown): string;
 export function edgeKey(edge: LineageEdge): string;
 export function compareEdges(
   actual: LineageEdge[],

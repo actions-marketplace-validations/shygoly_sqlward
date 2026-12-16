@@ -77,6 +77,17 @@
     "diagnostics": {
       "type": "array",
       "items": { "$ref": "#/$defs/SemanticDiagnostic" }
+    },
+    "params": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/SqlParam" },
+      "default": []
+    },
+    "inputRequired": {
+      "anyOf": [
+        { "$ref": "#/$defs/InputRequiredHint" },
+        { "type": "null" }
+      ]
     }
   },
   "$defs": {
@@ -133,6 +144,36 @@
             { "type": "object", "additionalProperties": true },
             { "type": "null" }
           ]
+        }
+      }
+    },
+    "SqlParam": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["index", "placeholder", "value"],
+      "properties": {
+        "index": { "type": "integer", "minimum": 1 },
+        "placeholder": { "type": "string", "minLength": 1 },
+        "value": {},
+        "valueType": {
+          "anyOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "InputRequiredHint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["field", "reasonCode", "message", "allowedCandidates"],
+      "properties": {
+        "field": { "type": "string", "minLength": 1 },
+        "reasonCode": { "type": "string", "minLength": 1 },
+        "message": { "type": "string", "minLength": 1 },
+        "allowedCandidates": {
+          "type": "array",
+          "items": { "type": "string" }
         }
       }
     }

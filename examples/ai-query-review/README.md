@@ -30,3 +30,5 @@ A review matches the candidate SELECT to one approved AST in the source dialect 
 A partition advisory means the analyzer could not confirm a simple top-level conjunctive comparison to a literal or parameter. Actual pruning and runtime costs depend on the engine. With `targetDialect`, a matching source metric can use an approved target template. Otherwise the original SQL is reparsed under the target dialect as a portability probe. `TARGET_PARSED` establishes target syntax only. Review target-dialect semantics using its own approved definition (`dialectSql`) and database tests. Use the existing policy API independently before execution.
 
 The test fixture executes synthetic rows using Node's SQLite engine and compares four approved answers to four wrong alternatives. The query-review API itself is offline and never executes SQL.
+
+For the opt-in, hash-pinned PhysioNet MIMIC-IV Demo 2.2 execution benchmark (7 counterexample pairs, separate equivalent-SQL false-positive controls, and static-review boundary demonstrations), see [`benchmarks/README.md`](../../benchmarks/README.md).

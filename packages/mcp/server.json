@@ -3,7 +3,7 @@
   "name": "io.github.shygoly/sqlward",
   "title": "SqlWard SQL Lineage & Security Guardrail",
   "description": "Offline column-level SQL lineage (8 dialects), dbt blast-radius diff, and SQL guardrails.",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "websiteUrl": "https://github.com/shygoly/sqlward#readme",
   "repository": {
     "url": "https://github.com/shygoly/sqlward",
@@ -15,7 +15,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@szdatatalk/sqlward-mcp",
-      "version": "0.6.1",
+      "version": "0.7.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"

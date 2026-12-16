@@ -142,3 +142,125 @@ fn transitive_column_acl_frozen_suite_and_signed_receipts() {
     let bad_tenant = verify_decision_receipt_v1(&receipt, &registry, "tenant-b");
     assert_ne!(bad_tenant.status, ReceiptVerificationStatus::Verified);
 }
+
+#[test]
+fn transitive_column_acl_blocks_hidden_select_clauses_and_joins_in_queries_and_views() {
+    let mut snap: PolicySnapshot = serde_json::from_value(serde_json::json!({
+        "policyId": "pol-acl-r1-remediation",
+        "policyVersion": "1.0.0",
+        "profile": "read-only",
+        "deniedLabels": ["PII"],
+        "allowedRoles": ["analyst"],
+        "allowedTenants": ["tenant-a"],
+        "catalogVersion": "cat-r1",
+        "enforceColumnAcl": true,
+        "relations": {
+            "ods.customers": {
+                "kind": "table",
+                "sensitivityLabels": [],
+                "columns": ["customer_id", "region", "ssn", "email"],
+                "columnLabels": { "ssn": ["PII"], "email": ["PII"] }
+            },
+            "ods.orders_pii": {
+                "kind": "table",
+                "sensitivityLabels": [],
+                "columns": ["order_id", "customer_id", "ssn", "amount"],
+                "columnLabels": { "ssn": ["PII"] }
+            },
+            "dws.v_distinct_on": {
+                "kind": "view",
+                "sensitivityLabels": [],
+                "viewSql": "SELECT DISTINCT ON (ssn) customer_id FROM ods.customers"
+            },
+            "dws.v_win": {
+                "kind": "view",
+                "sensitivityLabels": [],
+                "viewSql": "SELECT customer_id, COUNT(*) OVER w AS c FROM ods.customers WINDOW w AS (PARTITION BY ssn)"
+            },
+            "dws.v_qualify": {
+                "kind": "view",
+                "sensitivityLabels": [],
+                "viewSql": "SELECT customer_id FROM ods.customers QUALIFY ROW_NUMBER() OVER (PARTITION BY ssn ORDER BY customer_id) = 1"
+            }
+        }
+    }))
+    .expect("snapshot");
+    let principal = TrustedPrincipal {
+        principal_id: "analyst-1".into(),
+        tenant_id: Some("tenant-a".into()),
+        roles: vec!["analyst".into()],
+    };
+    let limits = WorkerLimits::default();
+
+    let must_deny = [
+        ("postgres", "SELECT DISTINCT ON (ssn) customer_id FROM ods.customers"),
+        ("postgres", "SELECT customer_id FROM dws.v_distinct_on"),
+        ("postgres", "SELECT customer_id, COUNT(*) OVER w FROM ods.customers WINDOW w AS (PARTITION BY ssn)"),
+        ("postgres", "SELECT customer_id, ROW_NUMBER() OVER w FROM ods.customers WINDOW w AS (ORDER BY ssn)"),
+        ("postgres", "SELECT customer_id FROM dws.v_win"),
+        ("spark", "SELECT customer_id FROM ods.customers QUALIFY ROW_NUMBER() OVER (PARTITION BY ssn ORDER BY customer_id) = 1"),
+        ("spark", "SELECT customer_id FROM dws.v_qualify"),
+        ("postgres", "SELECT o.order_id FROM ods.orders_pii o JOIN ods.customers c USING (ssn)"),
+        ("postgres", "SELECT o.order_id FROM ods.orders_pii o NATURAL JOIN ods.customers c"),
+        ("hive", "SELECT customer_id FROM ods.customers CLUSTER BY ssn"),
+        ("hive", "SELECT customer_id FROM ods.customers DISTRIBUTE BY ssn SORT BY customer_id"),
+        ("hive", "SELECT customer_id FROM ods.customers DISTRIBUTE BY customer_id SORT BY ssn"),
+        ("postgres", "SELECT customer_id FROM ods.customers LIMIT (SELECT COUNT(ssn) FROM ods.customers)"),
+        ("postgres", "SELECT customer_id FROM ods.customers OFFSET (SELECT COUNT(ssn) FROM ods.customers)"),
+        ("postgres", "SELECT customer_id FROM ods.customers FETCH FIRST (SELECT COUNT(ssn) FROM ods.customers) ROWS ONLY"),
+    ];
+
+    for (dialect, sql) in must_deny {
+        let rep = evaluate_sql_policy_v1_isolated(
+            sql,
+            dialect,
+            &snap,
+            Some(&principal),
+            None,
+            true,
+            &limits,
+        )
+        .expect("eval");
+        assert_eq!(
+            rep.decision,
+            PolicyDecision::Deny,
+            "expected DENY for [{dialect}] {sql}, got {:?} ({:?})",
+            rep.decision,
+            rep.reason_codes
+        );
+        assert!(
+            rep.reason_codes
+                .iter()
+                .any(|c| c == "POLICY_DENIED_SENSITIVITY_LABEL"),
+            "missing POLICY_DENIED_SENSITIVITY_LABEL for {sql}: {:?}",
+            rep.reason_codes
+        );
+    }
+
+    // Safe JOIN USING on non-PII column remains ALLOW
+    let safe_using = evaluate_sql_policy_v1_isolated(
+        "SELECT o.order_id FROM ods.orders_pii o JOIN ods.customers c USING (customer_id)",
+        "postgres",
+        &snap,
+        Some(&principal),
+        None,
+        true,
+        &limits,
+    )
+    .expect("eval");
+    assert_eq!(safe_using.decision, PolicyDecision::Allow);
+
+    // NATURAL JOIN when one table has missing column catalog fails closed to NEED_CONTEXT
+    snap.relations.get_mut("ods.orders_pii").unwrap().columns = None;
+    let nat_incomplete = evaluate_sql_policy_v1_isolated(
+        "SELECT o.order_id FROM ods.orders_pii o NATURAL JOIN ods.customers c",
+        "postgres",
+        &snap,
+        Some(&principal),
+        None,
+        true,
+        &limits,
+    )
+    .expect("eval");
+    assert_eq!(nat_incomplete.decision, PolicyDecision::NeedContext);
+}

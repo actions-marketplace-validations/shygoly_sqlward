@@ -7,6 +7,8 @@
 
 pub mod canonical;
 pub mod catalog;
+pub mod formula;
+pub mod interop;
 pub mod ontology;
 pub mod relational_ir;
 pub mod v1;
@@ -20,6 +22,10 @@ pub use catalog::{
     CanonicalDataType, CatalogColumn, CatalogCompleteness, CatalogProvenance, CatalogTable,
     ForeignKeySpec, TargetAssignmentReport, TypeCompatibility, TypedCatalogValidationReport,
     TypedSchemaCatalog, TYPED_CATALOG_SCHEMA_VERSION,
+};
+pub use formula::{parse_metric_formula, FormulaBinOp, FormulaExpr, MAX_FORMULA_DEPTH};
+pub use interop::{
+    import_apache_ossie, OssieImportResult, OssieImportStatus, APACHE_OSSIE_SUPPORTED_PROFILE,
 };
 pub use ontology::{
     from_legacy_v1_snapshot, to_legacy_v1_snapshot, validate_mapping_set, FieldMapping,

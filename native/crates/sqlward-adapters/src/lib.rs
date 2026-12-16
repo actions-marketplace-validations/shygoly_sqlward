@@ -16,7 +16,7 @@ pub mod robot;
 
 use sha2::{Digest, Sha256};
 
-pub const ADAPTERS_VERSION: &str = "0.6.1";
+pub const ADAPTERS_VERSION: &str = "0.7.0";
 
 pub(crate) fn canonical_sha256<T: serde::Serialize>(value: &T) -> Result<String, String> {
     let v = serde_json::to_value(value).map_err(|e| format!("serialize: {e}"))?;
